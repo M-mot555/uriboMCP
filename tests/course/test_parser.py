@@ -154,3 +154,55 @@ def test_current_assignment_detail_reads_submission_period_header():
     detail = parse_assignment_detail(html, idnumber="20263X0542001", report_id="72231")
     assert detail["deadline"] == "2026-11-24T10:40"
     assert detail["available_from"] == "2026-11-17T11:40"
+
+
+STORED_OBJECT_ROW = """
+<h1 id="courseName">プログラミング演習</h1>
+<div id="materialList">
+  <div id="material{resource}"
+       class="course-result-list contents-display-flex materialCss clearfix">
+    <label class="material-file-name link-txt bold-txt fileDownload">{name}</label>
+    <span class="fileName">{name}</span>
+    <span class="objectName">2026/aa/bb/object-{resource}</span>
+    <span class="scanStatus">1</span>
+    <span class="resource_Id">{resource}</span>
+    <input id="dlMaterialId" value="9{resource}">
+  </div>
+</div>
+"""
+
+
+def test_stored_material_rows_are_files_whatever_their_extension():
+    """Regression for #17: program files were dropped from the material list."""
+    for name in ("sample.py", "notebook.ipynb", "setup.exe", "Makefile"):
+        html = STORED_OBJECT_ROW.format(name=name, resource="270001")
+        material = parse_course_page(html, idnumber="20261X0161001")["contents"][0]
+        assert [a["name"] for a in material["attachments"]] == [name], name
+        attachment = material["attachments"][0]
+        assert attachment["object_name"] == "2026/aa/bb/object-270001"
+        assert attachment["resource_id"] == "270001"
+        assert attachment["content_id"] == "9270001"
+
+
+def test_submitted_program_file_is_a_report_download():
+    html = """
+    <main><h1>課題</h1>
+      <form><input name="reportId" value="700"></form>
+      <div><div class="link-txt downloadFile">answer.py</div>
+        <div class="fileName">answer.py</div>
+        <div class="objectName">2026/aa/bb/submitted-py</div></div>
+    </main>"""
+    detail = parse_assignment_detail(html, idnumber="C1", report_id="700")
+    assert [a["name"] for a in detail["attachments"]] == ["answer.py"]
+    assert detail["attachments"][0]["object_name"] == "2026/aa/bb/submitted-py"
+
+
+def test_rows_without_a_stored_object_gain_no_attachment():
+    page = parse_course_page(CURRENT_REPORT_ROWS, idnumber="20263X0032001")
+    assert all(item["attachments"] == [] for item in page["contents"])
+    link_only = """
+    <div class="course-result-list materialCss">
+      <a class="title" href="/lms/course/material?idnumber=C1&materialId=5">script.py の解説ページ</a>
+    </div>"""
+    material = parse_course_page(link_only, idnumber="C1")["contents"][0]
+    assert material["attachments"] == []

@@ -183,7 +183,15 @@ def _attachments(container: Tag, base_url: str, idnumber: str) -> tuple[Attachme
             token in target_text.lower()
             for token in ("download", "filedown", "setfiledown", "make/tempfile")
         )
-        if not is_file:
+        # BEEF+ names the stored object next to every file it serves. A row
+        # that carries one is a file whatever its extension (program sources,
+        # notebooks, archives), so the extension list above is not consulted.
+        stored_object = (
+            anchor.get("data-object-name")
+            or _text(field_container.select_one(".objectName"))
+            or _named_value(field_container, "objectName", "object-name")
+        )
+        if not is_file and not stored_object:
             continue
         resource_id = (
             anchor.get("data-resource-id")
@@ -199,11 +207,7 @@ def _attachments(container: Tag, base_url: str, idnumber: str) -> tuple[Attachme
         report_id = _named_value(container, "reportId")
         if is_report_download and report_id:
             content_id = report_id
-        object_name = (
-            anchor.get("data-object-name")
-            or _text(field_container.select_one(".objectName"))
-            or _named_value(field_container, "objectName", "object-name")
-        )
+        object_name = stored_object
         if not object_name:
             object_name = next(
                 (
