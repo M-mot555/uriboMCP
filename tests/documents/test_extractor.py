@@ -1,3 +1,4 @@
+import json
 import zipfile
 from pathlib import Path
 
@@ -52,3 +53,46 @@ def test_office_open_xml_fallbacks_extract_document_slide_and_sheet_text(tmp_pat
     assert "文書本文" in extract_document(docx).pages[0].text
     assert "スライド本文" in extract_document(pptx).pages[0].text
     assert "セル値" in extract_document(xlsx).pages[0].text
+
+
+def test_program_source_is_read_as_text(tmp_path):
+    """Regression for #17: source files used to be 'unsupported'."""
+    source = tmp_path / "field.py"
+    source.write_text("def add(x, y):\n    return (x + y) % 11  # 有限体\n", encoding="utf-8")
+    result = extract_document(source)
+    assert result.status == "ok"
+    assert "def add(x, y):" in result.pages[0].text
+    assert "有限体" in result.chunks[0].text
+    legacy = tmp_path / "Main.java"
+    legacy.write_bytes("// 日本語のコメント\nclass Main {}\n".encode("cp932"))
+    assert "日本語のコメント" in extract_document(legacy).pages[0].text
+
+
+def test_notebook_yields_cell_sources_without_outputs(tmp_path):
+    notebook = tmp_path / "exercise.ipynb"
+    notebook.write_text(json.dumps({
+        "nbformat": 4,
+        "cells": [
+            {"cell_type": "markdown", "source": ["# 演習\n", "説明文"]},
+            {"cell_type": "code", "source": "print(1 + 1)",
+             "outputs": [{"output_type": "stream", "text": ["OUTPUT-MARKER"]},
+                         {"data": {"image/png": "iVBORw0KGgoAAAANS"}}]},
+            {"cell_type": "code", "source": []},
+        ],
+    }), encoding="utf-8")
+    result = extract_document(notebook)
+    assert result.status == "ok"
+    text = result.pages[0].text
+    assert "# 演習\n説明文" in text and "print(1 + 1)" in text
+    assert "OUTPUT-MARKER" not in text and "iVBORw0" not in text
+
+
+def test_broken_notebook_is_an_error_result_not_an_exception(tmp_path):
+    for name, payload in (("cut.ipynb", "{\"cells\": ["), ("list.ipynb", "[1, 2]"),
+                          ("odd.ipynb", "{\"cells\": [3, {\"source\": 5}]}")):
+        path = tmp_path / name
+        path.write_text(payload, encoding="utf-8")
+        result = extract_document(path)
+        assert result.status in {"ok", "error"}, name
+        assert not any(page.text.strip() for page in result.pages), name
+    assert extract_document(tmp_path / "cut.ipynb").status == "error"

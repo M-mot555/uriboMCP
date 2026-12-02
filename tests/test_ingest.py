@@ -272,3 +272,98 @@ def test_rows_without_a_request_do_not_pause(tmp_path: Path) -> None:
         ).sync_course(idnumber="C1", skip_unchanged_details=True)
     assert result["details_fetched"] == 0
     assert pauses == []
+
+
+class NamedFileClient(FakeClient):
+    """Serves one material whose attachment has the given name and bytes."""
+
+    def __init__(self, name: str, data: bytes) -> None:
+        super().__init__()
+        self.name = name
+        self.data = data
+
+    def fetch_course(self, idnumber: str) -> str:
+        return f"""
+<h1 class="course-title">演習</h1>
+<article class="contents-material" data-module="material" data-content-id="1">
+  <a class="material-title" href="/lms/course/material?idnumber=C1&materialId=1">配布</a>
+  <a href="/lms/course/download?id=1" download>{self.name}</a>
+</article>"""
+
+    def download_attachment(self, attachment, *, destination_dir: Path, max_bytes: int):
+        self.download_calls += 1
+        destination_dir.mkdir(parents=True, exist_ok=True)
+        path = destination_dir / self.name
+        path.write_bytes(self.data)
+        return DownloadedFile(
+            path=path, file_name=self.name, media_type=None,
+            size_bytes=path.stat().st_size,
+            response_url="https://beefplus.center.kobe-u.ac.jp/lms/course/download?id=1",
+        )
+
+
+def _ingestor(settings, connection, client):
+    return CourseIngestor(
+        settings=settings, repository=Repository(connection), client=client,
+        pause=lambda: None,
+    )
+
+
+def test_cached_unsupported_source_file_is_reread_without_download(
+    tmp_path: Path,
+) -> None:
+    """Regression for #17: files cached before source files became readable."""
+    settings = load_settings(root=tmp_path)
+    client = NamedFileClient("field.py", b"def mul(x, y): return x * y\n")
+    with database(settings.paths.db_path) as connection:
+        ingestor = _ingestor(settings, connection, client)
+        ingestor.sync_course(idnumber="C1")
+        # Recreate the state an older version left behind.
+        connection.execute("DELETE FROM document_chunks")
+        connection.execute("DELETE FROM document_pages")
+        connection.execute(
+            "UPDATE attachments SET extract_status='unsupported', "
+            "error_message='unsupported extension: .py'"
+        )
+        connection.commit()
+
+        second = ingestor.sync_course(idnumber="C1")
+
+        assert client.download_calls == 1
+        assert second["attachments_downloaded"] == 0
+        assert second["attachments_reused"] == 1
+        row = connection.execute(
+            "SELECT extract_status,error_message,updated_at FROM attachments"
+        ).fetchone()
+        assert row["extract_status"] == "ok" and row["error_message"] is None
+        chunk = connection.execute("SELECT text FROM document_chunks").fetchone()
+        assert "def mul(x, y)" in chunk["text"]
+
+        ingestor.sync_course(idnumber="C1")
+        again = connection.execute("SELECT updated_at FROM attachments").fetchone()
+        assert again["updated_at"] == row["updated_at"]
+        assert client.download_calls == 1
+
+
+def test_cached_unreadable_file_is_left_alone(tmp_path: Path, monkeypatch) -> None:
+    import uribo_mcp.ingest as ingest_module
+
+    settings = load_settings(root=tmp_path)
+    client = NamedFileClient("tool.bin", b"\x00\x01\x02")
+    with database(settings.paths.db_path) as connection:
+        ingestor = _ingestor(settings, connection, client)
+        first = ingestor.sync_course(idnumber="C1")
+        assert first["attachments_downloaded"] == 1
+        before = dict(connection.execute("SELECT * FROM attachments").fetchone())
+        assert before["extract_status"] == "unsupported"
+
+        def refuse(*args, **kwargs):
+            raise AssertionError("an unreadable cached file must not be re-read")
+
+        monkeypatch.setattr(ingest_module, "extract_document", refuse)
+        second = ingestor.sync_course(idnumber="C1")
+        assert second["attachments_reused"] == 1
+        after = dict(connection.execute("SELECT * FROM attachments").fetchone())
+        assert {k: v for k, v in after.items() if k != "last_seen_at"} == {
+            k: v for k, v in before.items() if k != "last_seen_at"
+        }

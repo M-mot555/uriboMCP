@@ -7,6 +7,7 @@ course material remains readable in a minimal installation.
 from __future__ import annotations
 
 import hashlib
+import json
 import mimetypes
 import re
 import subprocess
@@ -38,6 +39,24 @@ _MEDIA_TYPES = {
     ".csv": "text/csv", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp",
 }
 _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".tif", ".tiff", ".bmp"}
+# Read as plain text: tabular text, markup that is written by hand, and program
+# sources handed out as course material.
+_TEXT_SUFFIXES = frozenset({
+    ".txt", ".csv", ".tsv", ".md", ".tex",
+    ".py", ".c", ".h", ".cc", ".cpp", ".hpp", ".java", ".js", ".go", ".rs",
+    ".rb", ".sh", ".m", ".r", ".jl", ".sql", ".f90",
+})
+_NOTEBOOK_SUFFIX = ".ipynb"
+
+
+def reads_without_ocr(path: str | Path) -> bool:
+    """Whether ``extract_document`` reads this file's text with no extra tool.
+
+    A cached file that an older version recorded as ``unsupported`` is worth
+    reading again only when this is true.
+    """
+    suffix = Path(path).suffix.lower()
+    return suffix in _TEXT_SUFFIXES or suffix == _NOTEBOOK_SUFFIX
 
 
 def sha256_file(path: str | Path) -> str:
@@ -139,6 +158,35 @@ def _read_text(path: Path) -> list[DocumentPage]:
     return [DocumentPage(1, raw.decode("utf-8", errors="replace"))]
 
 
+def _read_notebook(path: Path) -> list[DocumentPage]:
+    """Return the cell sources of a Jupyter notebook as one page.
+
+    Outputs are left out: they hold embedded images and long printed data,
+    which would bury the text a reader searches for.
+    """
+    notebook = json.loads(_read_text(path)[0].text)
+    if not isinstance(notebook, dict):
+        raise ValueError("notebook is not a JSON object")
+    cells = notebook.get("cells")
+    if not isinstance(cells, list):  # nbformat 3 keeps cells in worksheets
+        cells = [
+            cell
+            for sheet in notebook.get("worksheets") or []
+            if isinstance(sheet, dict)
+            for cell in sheet.get("cells") or []
+        ]
+    sources: list[str] = []
+    for cell in cells:
+        if not isinstance(cell, dict):
+            continue
+        source = cell.get("source", cell.get("input"))
+        if isinstance(source, list):
+            source = "".join(part for part in source if isinstance(part, str))
+        if isinstance(source, str) and source.strip():
+            sources.append(source.strip())
+    return [DocumentPage(1, "\n\n".join(sources))] if sources else []
+
+
 def _ocr_pdf_page(path: Path, page_number: int, backend: OcrBackend) -> str:
     """Render exactly one PDF page before passing it to the configured OCR.
 
@@ -222,8 +270,10 @@ def extract_document(
             pages = _read_pptx(file_path, limits.max_pages)
         elif suffix == ".xlsx":
             pages = _read_xlsx(file_path, limits.max_pages)
-        elif suffix in {".txt", ".csv"}:
+        elif suffix in _TEXT_SUFFIXES:
             pages = _read_text(file_path)
+        elif suffix == _NOTEBOOK_SUFFIX:
+            pages = _read_notebook(file_path)
         elif suffix in _IMAGE_SUFFIXES:
             if not ocr_backend:
                 return DocumentResult("unsupported", digest, media_type, error="OCR backend is not configured")
@@ -234,5 +284,5 @@ def extract_document(
             pages, limits.chunk_chars, limits.chunk_overlap_chars
         )
         return DocumentResult("ok", digest, media_type, tuple(pages), chunks, truncated=truncated)
-    except (OSError, zipfile.BadZipFile, ElementTree.ParseError, RuntimeError) as exc:
+    except (OSError, zipfile.BadZipFile, ElementTree.ParseError, RuntimeError, ValueError) as exc:
         return DocumentResult("error", digest, media_type, error=f"{type(exc).__name__}: {exc}")

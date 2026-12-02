@@ -17,7 +17,12 @@ from uribo_mcp.course.parser import (
     parse_assignment_detail,
     parse_course_page,
 )
-from uribo_mcp.documents.extractor import DocumentLimits, extract_document
+from uribo_mcp.documents.extractor import (
+    DocumentLimits,
+    DocumentResult,
+    extract_document,
+    reads_without_ocr,
+)
 from uribo_mcp.documents.ocr import TesseractCliBackend
 from uribo_mcp.models import AttachmentRecord, CourseRecord, ItemRecord
 from uribo_mcp.repository import Repository, canonical_json, content_hash
@@ -218,6 +223,10 @@ class AttachmentIngestor:
             changed_fields=saved.changed_fields,
         )
         if cached_path is not None:
+            if row["extract_status"] == "unsupported" and reads_without_ocr(
+                cached_path
+            ):
+                self._reread_cached(saved.id, cached_path)
             return "reused"
         previous_sha = row["sha256"] if row else None
         target_dir = (
@@ -232,22 +241,7 @@ class AttachmentIngestor:
                 destination_dir=target_dir,
                 max_bytes=self.settings.documents.max_file_bytes,
             )
-            limits = DocumentLimits(
-                max_bytes=self.settings.documents.max_file_bytes,
-                max_pages=self.settings.documents.max_pdf_pages,
-                chunk_chars=self.settings.documents.chunk_chars,
-                chunk_overlap_chars=self.settings.documents.chunk_overlap_chars,
-                ocr_min_native_chars=self.settings.documents.ocr_min_chars_per_page,
-            )
-            ocr = (
-                TesseractCliBackend(
-                    self.settings.documents.tesseract_command,
-                    default_language=self.settings.documents.ocr_languages,
-                )
-                if self.settings.features.ocr
-                else None
-            )
-            result = extract_document(downloaded.path, limits=limits, ocr_backend=ocr)
+            result = self._extract(downloaded.path)
             if (
                 previous_sha
                 and previous_sha == result.sha256
@@ -255,34 +249,11 @@ class AttachmentIngestor:
                 and row["extract_status"] == "ok"
             ):
                 return "downloaded"
-            pages = [
-                {
-                    "page_number": page.number,
-                    "text": page.text,
-                    "extraction_method": page.source,
-                }
-                for page in result.pages
-            ]
-            chunks = [
-                {
-                    "chunk_index": chunk.index,
-                    "page_start": chunk.page_start,
-                    "page_end": chunk.page_end,
-                    "text": chunk.text,
-                }
-                for chunk in result.chunks
-            ]
-            methods = sorted({page.source for page in result.pages})
-            self.repository.replace_document_text(
+            self._store_text(
                 saved.id,
-                pages,
-                chunks,
-                status=result.status,
-                method="+".join(methods) or None,
-                sha256=result.sha256,
+                result,
+                path=downloaded.path,
                 size_bytes=downloaded.size_bytes,
-                local_path=str(downloaded.path),
-                error_message=result.error,
             )
             return (
                 "downloaded"
@@ -299,6 +270,78 @@ class AttachmentIngestor:
                 error_message=f"{type(exc).__name__}: {exc}",
             )
             raise
+
+    def _extract(self, path: Path) -> DocumentResult:
+        limits = DocumentLimits(
+            max_bytes=self.settings.documents.max_file_bytes,
+            max_pages=self.settings.documents.max_pdf_pages,
+            chunk_chars=self.settings.documents.chunk_chars,
+            chunk_overlap_chars=self.settings.documents.chunk_overlap_chars,
+            ocr_min_native_chars=self.settings.documents.ocr_min_chars_per_page,
+        )
+        ocr = (
+            TesseractCliBackend(
+                self.settings.documents.tesseract_command,
+                default_language=self.settings.documents.ocr_languages,
+            )
+            if self.settings.features.ocr
+            else None
+        )
+        return extract_document(path, limits=limits, ocr_backend=ocr)
+
+    def _store_text(
+        self,
+        attachment_id: int,
+        result: DocumentResult,
+        *,
+        path: Path,
+        size_bytes: int,
+    ) -> None:
+        pages = [
+            {
+                "page_number": page.number,
+                "text": page.text,
+                "extraction_method": page.source,
+            }
+            for page in result.pages
+        ]
+        chunks = [
+            {
+                "chunk_index": chunk.index,
+                "page_start": chunk.page_start,
+                "page_end": chunk.page_end,
+                "text": chunk.text,
+            }
+            for chunk in result.chunks
+        ]
+        methods = sorted({page.source for page in result.pages})
+        self.repository.replace_document_text(
+            attachment_id,
+            pages,
+            chunks,
+            status=result.status,
+            method="+".join(methods) or None,
+            sha256=result.sha256,
+            size_bytes=size_bytes,
+            local_path=str(path),
+            error_message=result.error,
+        )
+
+    def _reread_cached(self, attachment_id: int, path: Path) -> None:
+        """Read a cached file that an older version could not, without a download.
+
+        Anything short of readable text leaves the stored row as it is, so a
+        file that still cannot be read is not rewritten on every sync.
+        """
+        try:
+            result = self._extract(path)
+            if result.status != "ok":
+                return
+            self._store_text(
+                attachment_id, result, path=path, size_bytes=path.stat().st_size
+            )
+        except Exception as exc:
+            LOGGER.warning("re-reading cached attachment %s failed: %s", path.name, exc)
 
     @staticmethod
     def _cached_attachment_path(
