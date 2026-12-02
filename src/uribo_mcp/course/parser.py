@@ -125,7 +125,16 @@ def _attachments(container: Tag, base_url: str, idnumber: str) -> tuple[Attachme
         "a[href], a[onclick], button[onclick], button[value], "
         ".fileDownload, .downloadFile"
     )
-    for anchor in candidates:
+    # Elements that qualify by the rules below come first, in page order. Only
+    # then may a stored object alone make a file of what is left, so a row
+    # that already yielded its download link keeps that link's name and URL.
+    triggers = {"fileDownload", "downloadFile"}
+    by_stored_object = sorted(
+        candidates, key=lambda tag: not triggers & set(tag.get("class") or [])
+    )
+    ordered = [(tag, False) for tag in candidates]
+    ordered += [(tag, True) for tag in by_stored_object]
+    for anchor, object_suffices in ordered:
         classes = set(anchor.get("class") or [])
         is_report_download = "downloadFile" in classes
         is_known_trigger = is_report_download or "fileDownload" in classes
@@ -185,13 +194,13 @@ def _attachments(container: Tag, base_url: str, idnumber: str) -> tuple[Attachme
         )
         # BEEF+ names the stored object next to every file it serves. A row
         # that carries one is a file whatever its extension (program sources,
-        # notebooks, archives), so the extension list above is not consulted.
+        # notebooks, archives), which the extension list above cannot cover.
         stored_object = (
             anchor.get("data-object-name")
             or _text(field_container.select_one(".objectName"))
             or _named_value(field_container, "objectName", "object-name")
         )
-        if not is_file and not stored_object:
+        if not is_file and not (object_suffices and stored_object):
             continue
         resource_id = (
             anchor.get("data-resource-id")

@@ -2,7 +2,13 @@ import json
 import zipfile
 from pathlib import Path
 
-from uribo_mcp.documents import DocumentLimits, OcrBackend, extract_document, sha256_file
+from uribo_mcp.documents import (
+    DocumentLimits,
+    OcrBackend,
+    extract_document,
+    reads_without_ocr,
+    sha256_file,
+)
 
 
 class StubOcr(OcrBackend):
@@ -96,3 +102,23 @@ def test_broken_notebook_is_an_error_result_not_an_exception(tmp_path):
         assert result.status in {"ok", "error"}, name
         assert not any(page.text.strip() for page in result.pages), name
     assert extract_document(tmp_path / "cut.ipynb").status == "error"
+
+
+def test_old_format_notebook_cells_are_read_and_kept_apart(tmp_path):
+    notebook = tmp_path / "old.ipynb"
+    notebook.write_text(json.dumps({
+        "nbformat": 3,
+        "worksheets": [{"cells": [
+            {"cell_type": "code", "input": ["x = 1\n", "y = 2"]},
+            {"cell_type": "markdown", "source": "説明"},
+        ]}],
+    }), encoding="utf-8")
+    assert extract_document(notebook).pages[0].text == "x = 1\ny = 2\n\n説明"
+
+
+def test_reads_without_ocr_names_text_formats_only(tmp_path):
+    assert reads_without_ocr(tmp_path / "a.py")
+    assert reads_without_ocr(tmp_path / "A.PY")
+    assert reads_without_ocr("notes.ipynb")
+    for name in ("slides.pdf", "scan.png", "bundle.zip", "Makefile"):
+        assert not reads_without_ocr(tmp_path / name), name

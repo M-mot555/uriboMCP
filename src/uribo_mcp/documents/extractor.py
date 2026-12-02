@@ -44,7 +44,8 @@ _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".tif", ".tiff", ".
 _TEXT_SUFFIXES = frozenset({
     ".txt", ".csv", ".tsv", ".md", ".tex",
     ".py", ".c", ".h", ".cc", ".cpp", ".hpp", ".java", ".js", ".go", ".rs",
-    ".rb", ".sh", ".m", ".r", ".jl", ".sql", ".f90",
+    ".rb", ".sh", ".m", ".r", ".jl", ".sql", ".f90", ".hs", ".ml", ".cs",
+    ".kt", ".swift", ".php", ".pl", ".v", ".s", ".asm",
 })
 _NOTEBOOK_SUFFIX = ".ipynb"
 

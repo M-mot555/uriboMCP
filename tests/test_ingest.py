@@ -357,13 +357,79 @@ def test_cached_unreadable_file_is_left_alone(tmp_path: Path, monkeypatch) -> No
         before = dict(connection.execute("SELECT * FROM attachments").fetchone())
         assert before["extract_status"] == "unsupported"
 
-        def refuse(*args, **kwargs):
-            raise AssertionError("an unreadable cached file must not be re-read")
-
-        monkeypatch.setattr(ingest_module, "extract_document", refuse)
+        reads: list[Path] = []
+        monkeypatch.setattr(
+            ingest_module, "extract_document", lambda path, **kw: reads.append(path)
+        )
         second = ingestor.sync_course(idnumber="C1")
         assert second["attachments_reused"] == 1
+        assert reads == []
         after = dict(connection.execute("SELECT * FROM attachments").fetchone())
         assert {k: v for k, v in after.items() if k != "last_seen_at"} == {
             k: v for k, v in before.items() if k != "last_seen_at"
         }
+
+
+def _rows(connection) -> list[dict]:
+    return [
+        {k: v for k, v in dict(row).items() if k != "last_seen_at"}
+        for row in connection.execute("SELECT * FROM attachments")
+    ]
+
+
+def test_readable_cached_file_is_not_read_again(tmp_path: Path, monkeypatch) -> None:
+    import uribo_mcp.ingest as ingest_module
+
+    settings = load_settings(root=tmp_path)
+    client = NamedFileClient("field.py", b"x = 1\n")
+    with database(settings.paths.db_path) as connection:
+        ingestor = _ingestor(settings, connection, client)
+        ingestor.sync_course(idnumber="C1")
+        before = _rows(connection)
+        assert before[0]["extract_status"] == "ok"
+
+        reads: list[Path] = []
+        monkeypatch.setattr(
+            ingest_module, "extract_document", lambda path, **kw: reads.append(path)
+        )
+        assert ingestor.sync_course(idnumber="C1")["attachments_reused"] == 1
+        assert reads == []
+        assert _rows(connection) == before
+
+        # A file that failed for another reason is not this path's business.
+        connection.execute("UPDATE attachments SET extract_status='error'")
+        connection.commit()
+        ingestor.sync_course(idnumber="C1")
+        assert reads == []
+
+
+def test_failed_reread_keeps_the_row_and_the_sync(tmp_path: Path, monkeypatch) -> None:
+    import uribo_mcp.ingest as ingest_module
+    from uribo_mcp.documents import DocumentResult
+
+    settings = load_settings(root=tmp_path)
+    client = NamedFileClient("field.py", b"x = 1\n")
+    with database(settings.paths.db_path) as connection:
+        ingestor = _ingestor(settings, connection, client)
+        ingestor.sync_course(idnumber="C1")
+        connection.execute("DELETE FROM document_chunks")
+        connection.execute(
+            "UPDATE attachments SET extract_status='unsupported', "
+            "error_message='unsupported extension: .py'"
+        )
+        connection.commit()
+        before = _rows(connection)
+
+        def not_ok(path, **kwargs):
+            return DocumentResult("error", "0" * 64, None, error="size_limit_exceeded")
+
+        def broken(path, **kwargs):
+            raise OSError("disk went away")
+
+        for stand_in in (not_ok, broken):
+            monkeypatch.setattr(ingest_module, "extract_document", stand_in)
+            result = ingestor.sync_course(idnumber="C1")
+            assert result["attachments_reused"] == 1, stand_in.__name__
+            assert result["attachments_failed"] == 0, stand_in.__name__
+            assert _rows(connection) == before, stand_in.__name__
+        assert client.download_calls == 1

@@ -206,3 +206,28 @@ def test_rows_without_a_stored_object_gain_no_attachment():
     </div>"""
     material = parse_course_page(link_only, idnumber="C1")["contents"][0]
     assert material["attachments"] == []
+
+
+def test_each_way_of_naming_the_stored_object_marks_a_file():
+    rows = {
+        "attribute": """<div class="course-result-list">
+            <a class="title" href="#" data-object-name="2026/aa/attr">run.sh</a></div>""",
+        "input": """<div class="course-result-list">
+            <a class="title" href="#">run.sh</a>
+            <input name="objectName" value="2026/aa/input"></div>""",
+    }
+    for kind, html in rows.items():
+        material = parse_course_page(html, idnumber="C1")["contents"][0]
+        assert [a["name"] for a in material["attachments"]] == ["run.sh"], kind
+        assert material["attachments"][0]["object_name"].startswith("2026/aa/"), kind
+
+
+def test_download_link_keeps_its_name_when_the_row_also_names_an_object():
+    html = """<div class="course-result-list">
+      <a class="title" href="/lms/course/detail?id=1">詳細</a>
+      <input name="objectName" value="2026/aa/stored-pdf">
+      <a href="/lms/dl?x=1" download>slides.pdf</a></div>"""
+    attachments = parse_course_page(html, idnumber="C1")["contents"][0]["attachments"]
+    assert [(a["name"], a["url"]) for a in attachments] == [
+        ("slides.pdf", "https://beefplus.center.kobe-u.ac.jp/lms/dl?x=1")
+    ]
