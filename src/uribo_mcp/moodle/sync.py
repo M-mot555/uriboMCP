@@ -44,6 +44,7 @@ from uribo_mcp.moodle.parser import (
     parse_enrolled_course,
     parse_forum_discussion,
     parse_forum_discussions,
+    parse_grade_report,
 )
 from uribo_mcp.repository import Repository, canonical_json, content_hash
 
@@ -128,6 +129,8 @@ class MoodleSynchronizer:
         self.pause = pause or (lambda: None)
         self.today = today or date.today()
         self._calendar_ok = True
+        # cmids of quizzes the grade table shows as taken; None = not known this run.
+        self._graded_quizzes: set[str] | None = None
         self.attachments = AttachmentIngestor(
             settings=settings, repository=repository, downloader=client, pause=self.pause
         )
@@ -246,6 +249,7 @@ class MoodleSynchronizer:
             "attachments_failed": 0,
             "media_skipped": 0,
         }
+        self._graded_quizzes = self._read_graded_quizzes(course, page["activities"])
         seen: list[str] = []
         for activity in page["activities"]:
             module = activity["module"]
@@ -273,6 +277,48 @@ class MoodleSynchronizer:
         return counts
 
     # --------------------------------------------------------------- internals
+    def _stored_status(self, source_id: str) -> str | None:
+        row = self.repository.conn.execute(
+            "SELECT metadata_json FROM items WHERE source=? AND source_id=?", (SOURCE, source_id)
+        ).fetchone()
+        try:
+            metadata = json.loads(row["metadata_json"]) if row else None
+        except (TypeError, ValueError):
+            return None
+        status = metadata.get("submission_status") if isinstance(metadata, dict) else None
+        return status if isinstance(status, str) else None
+
+    def _read_graded_quizzes(
+        self, course: dict[str, Any], activities: list[dict[str, Any]]
+    ) -> set[str] | None:
+        """Quizzes of this course the grade table shows as taken, or ``None``.
+
+        Quiz pages are never opened, so the student's own grade table is the
+        only evidence of a finished quiz.  It is read once per course, and only
+        while some quiz is not yet known to be taken.  ``None`` (nothing to
+        ask, fetch failed, page not recognised) keeps each stored status.
+        """
+        pending = [
+            activity["cmid"]
+            for activity in activities
+            if activity["module"] == "quiz"
+            and self._stored_status(f"test/{course['idnumber']}/{activity['cmid']}") != "submitted"
+        ]
+        if not pending:
+            return None
+        try:
+            report = parse_grade_report(self.client.fetch_grade_report(course["moodle_id"]))
+            self.pause()
+        except MoodleSessionExpired:
+            raise
+        except Exception as exc:
+            LOGGER.warning("Moodle grade table for %s failed: %s", course["idnumber"], exc)
+            return None
+        if not report["recognized"]:
+            LOGGER.warning("Moodle grade table for %s: unrecognised layout", course["idnumber"])
+            return None
+        return set(report["graded_quizzes"])
+
     def _load_fingerprints(self, key: str) -> dict[str, str]:
         row = self.repository.conn.execute(
             "SELECT value FROM user_preferences WHERE key=?", (key,)
@@ -382,6 +428,13 @@ class MoodleSynchronizer:
             draft.metadata["expected_completion"] = calendar["expected_completion"]
         if category in METADATA_ONLY:
             draft.metadata["read_policy"] = "metadata_only"
+            if module == "quiz":
+                if self._graded_quizzes is None:
+                    status = self._stored_status(draft.source_id)
+                else:
+                    status = "submitted" if cmid in self._graded_quizzes else None
+                if status:
+                    draft.metadata["submission_status"] = status
             draft.deadline = calendar.get("deadline") or self._fallback_deadline(draft.source_id)
             return draft
         fingerprint = content_hash(

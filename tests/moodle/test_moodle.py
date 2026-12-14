@@ -15,6 +15,7 @@ from uribo_mcp.moodle.parser import (
     parse_course_page,
     parse_enrolled_course,
     parse_forum_discussions,
+    parse_grade_report,
     parse_japanese_datetime,
 )
 from uribo_mcp.moodle.sync import MoodleSynchronizer, attachment_key
@@ -95,6 +96,35 @@ ASSIGN_HTML = """
 </div></div>
 """
 
+
+
+def _grade_row(module: str, cmid: str, title: str, grade: str) -> str:
+    menu = (
+        '<div class="action-menu moodle-actionmenu"><a href="#" title="操作">操作</a>'
+        f'<a href="{BASE}/mod/{module}/grade.php?id={cmid}&amp;itemid=141">評定分析 2</a></div>'
+    )
+    cell = f'<div class="d-flex"><div>{grade}</div><div>{menu}</div></div>' if grade != "-" else "-"
+    return f"""
+<tr class="cat_52"><th class="level2 item column-itemname cell c0" scope="row">
+  <div class="rowtitle"><a class="gradeitemheader" href="{BASE}/mod/{module}/view.php?id={cmid}">{title}</a></div></th>
+  <td class="level2 item itemcenter column-weight cell c1">10.00 %</td>
+  <td class="level2 item itemcenter column-grade cell c2">{cell}</td>
+  <td class="level2 item itemcenter column-range cell c3">0–5</td></tr>"""
+
+
+def _grade_html(*rows: str) -> str:
+    # Shape copied from a live Moodle 4.5 user grade report, text replaced.
+    return f"""
+<body id="page-grade-report-user-index"><table class="generaltable user-grade"><tbody>
+<tr><th class="category column-itemname cell c0">システムモデル</th></tr>{"".join(rows)}
+<tr><th class="level1 baggt column-itemname cell c0">総計 コース合計</th>
+  <td class="level1 baggt itemcenter column-grade cell c2">5.00</td></tr>
+</tbody></table></body>"""
+
+
+GRADE_HTML_PENDING = _grade_html(_grade_row("quiz", "102", "第1回 小テスト", "-"))
+GRADE_HTML_TAKEN = _grade_html(_grade_row("quiz", "102", "第1回 小テスト", "0.00"))
+
 FORUM_HTML = f"""
 <div id="region-main"><table><tbody>
 <tr class="discussion" data-region="discussion-list-item" data-discussionid="55">
@@ -136,6 +166,8 @@ class FakeMoodleClient:
         self.downloads: list[str] = []
         self.revision = 1
         self.fail: set[str] = set()  # substrings of URLs/cmids that raise ConnectionError
+        self.grade_html = GRADE_HTML_PENDING
+        self.grade_reports: list[str] = []
 
     def _maybe_fail(self, key: str) -> None:
         if any(marker in key for marker in self.fail):
@@ -150,6 +182,11 @@ class FakeMoodleClient:
     def fetch_course(self, course_id):
         self._maybe_fail(f"course:{course_id}")
         return self.course_html
+
+    def fetch_grade_report(self, course_id):
+        self.grade_reports.append(str(course_id))
+        self._maybe_fail(f"grades:{course_id}")
+        return self.grade_html
 
     def resolve_resource_file(self, cmid):
         self._maybe_fail(f"resource:{cmid}")
@@ -849,6 +886,120 @@ def test_partial_forum_listing_keeps_unseen_announcements(tmp_path: Path, monkey
     monkeypatch.setattr(FakeMoodleClient, "fetch_page", forum)
     _sync(settings, FakeMoodleClient())
     assert _rows(settings)["announcement/2026_3X004/d55"]["available"] == 1
+
+
+# ------------------------------------------------------- quiz taken (grades)
+def _quiz_status(settings):
+    row = _rows(settings)["test/2026_3X004/102"]
+    return row["is_done"], json.loads(row["metadata_json"]).get("submission_status")
+
+
+def test_grade_report_lists_only_quizzes_with_a_number() -> None:
+    report = parse_grade_report(
+        _grade_html(
+            _grade_row("quiz", "102", "第1回 小テスト", "5.00"),
+            _grade_row("quiz", "106", "第2回 小テスト", "0.00"),
+            _grade_row("quiz", "107", "第3回 小テスト", "-"),
+            _grade_row("assign", "104", "レポート1", "80.00"),
+        )
+    )
+    assert report == {"recognized": True, "graded_quizzes": {"102", "106"}}
+    # The action menu's own digits ("評定分析 2") are not a grade.
+    menu_only = _grade_row("quiz", "102", "第1回 小テスト", "5.00").replace("<div>5.00</div>", "<div>-</div>")
+    assert parse_grade_report(_grade_html(menu_only))["graded_quizzes"] == set()
+    assert parse_grade_report("<div class='errorbox'>エラー</div>") == {
+        "recognized": False,
+        "graded_quizzes": set(),
+    }
+
+
+def test_client_reads_the_grade_table_but_still_refuses_quiz_pages() -> None:
+    url = f"{BASE}/grade/report/user/index.php"
+    session = _Session({url: lambda u: _Response(u, text="<table class='user-grade'></table>")})
+    client = MoodleReadOnlyClient(session, base_url=BASE)
+    assert "user-grade" in client.fetch_grade_report(12634)
+    assert [(call[1], call[2]["params"]) for call in session.calls] == [(url, {"id": "12634"})]
+    for path in (
+        "mod/quiz/view.php?id=102",
+        "mod/quiz/grade.php?id=102",
+        "grade/report/user/index.php?id=1&action=x",
+        "grade/report/grader/index.php?id=1",
+        "grade/edit/tree/index.php?id=1",
+    ):
+        with pytest.raises(PermissionError):
+            client.fetch_page(path)
+
+
+def test_taken_quiz_is_done_without_opening_the_quiz(tmp_path: Path) -> None:
+    from uribo_mcp.legacy.common import is_done_effective
+
+    settings = load_settings(root=tmp_path)
+    client = FakeMoodleClient()
+    _sync(settings, client)
+    assert _quiz_status(settings) == (0, None)  # a dash is not "taken"
+    client.grade_html = GRADE_HTML_TAKEN
+    result = _sync(settings, client)["courses"]["2026_3X004"]
+    assert result["items_updated"] == 1
+    row = _rows(settings)["test/2026_3X004/102"]
+    assert _quiz_status(settings) == (0, "submitted")  # sync never writes is_done
+    assert is_done_effective(row["is_done"], row["metadata_json"], category=row["category"])
+    assert client.grade_reports == ["12634", "12634"]
+    assert not any("/mod/quiz/" in url for url in client.fetched)
+
+
+def test_grade_table_is_not_reread_once_every_quiz_is_taken(tmp_path: Path) -> None:
+    settings = load_settings(root=tmp_path)
+    client = FakeMoodleClient()
+    client.grade_html = GRADE_HTML_TAKEN
+    _sync(settings, client)
+    _sync(settings, client)
+    assert client.grade_reports == ["12634"]
+    assert _quiz_status(settings) == (0, "submitted")
+    quizless = FakeMoodleClient(_without(COURSE_HTML, "102"))
+    _sync(load_settings(root=tmp_path / "other"), quizless)
+    assert quizless.grade_reports == []
+
+
+@pytest.mark.parametrize("broken", ["fetch", "layout"])
+def test_unreadable_grade_table_keeps_the_stored_status(tmp_path: Path, broken) -> None:
+    settings = load_settings(root=tmp_path)
+    client = FakeMoodleClient()
+    client.grade_html = GRADE_HTML_TAKEN
+    _sync(settings, client)
+    # A second quiz appears, so the grade table is asked again and fails.
+    second = COURSE_HTML.replace("</ul>\n</li>\n</ul>", "").rstrip() + f"""
+  <li class="activity activity-wrapper quiz modtype_quiz" data-for="cmitem" data-id="106" id="module-106">
+    <div class="activity-item" data-activityname="第2回 小テスト">
+      <div class="activityname"><a class="aalink stretched-link" href="{BASE}/mod/quiz/view.php?id=106">
+        <span class="instancename">第2回 小テスト</span></a></div>
+    </div>
+  </li>
+  </ul>
+</li>
+</ul>
+"""
+    client.course_html = second
+    if broken == "fetch":
+        client.fail.add("grades:")
+    else:
+        client.grade_html = "<div class='errorbox'>エラー</div>"
+    result = _sync(settings, client)["courses"]["2026_3X004"]
+    assert "status" not in result and result["items_unavailable"] == 0
+    assert _quiz_status(settings) == (0, "submitted")
+    rows = _rows(settings)
+    assert "submission_status" not in json.loads(rows["test/2026_3X004/106"]["metadata_json"])
+    assert all(row["available"] == 1 for row in rows.values())
+
+
+def test_grade_table_session_expiry_aborts_the_source(tmp_path: Path) -> None:
+    settings = load_settings(root=tmp_path)
+
+    class Expired(FakeMoodleClient):
+        def fetch_grade_report(self, course_id):
+            raise MoodleSessionExpired("expired")
+
+    with pytest.raises(MoodleSessionExpired):
+        _sync(settings, Expired())
 
 
 def test_allowlist_refusal_fails_one_activity_not_the_source(tmp_path: Path) -> None:
