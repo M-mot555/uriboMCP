@@ -274,6 +274,38 @@ def parse_activity_page(html: str, *, base_url: str) -> dict[str, Any]:
     }
 
 
+_QUIZ_VIEW_PATH = "/mod/quiz/view.php"
+
+
+def parse_grade_report(html: str) -> dict[str, Any]:
+    """Return ``{"recognized", "graded_quizzes"}`` from ``grade/report/user/index.php``.
+
+    ``graded_quizzes`` holds the course-module ids of quizzes whose grade cell
+    shows a number.  Moodle writes a quiz grade only once an attempt is
+    finished, so a number means "taken".  A dash is not evidence of the
+    opposite (ungraded attempt, hidden grade), so such quizzes are simply
+    absent.  ``recognized`` is false when the page has no grade table (error or
+    maintenance page); callers must keep what they knew then.
+    """
+    soup = BeautifulSoup(html or "", "html.parser")
+    table = soup.select_one("table.user-grade")
+    graded: set[str] = set()
+    for row in table.select("tr") if table else []:
+        link = row.select_one(".column-itemname a[href]")
+        cell = row.select_one("td.column-grade")
+        if link is None or cell is None:
+            continue
+        parsed = urlparse(str(link["href"]))
+        cmid = (parse_qs(parsed.query).get("id") or [""])[0]
+        if not parsed.path.endswith(_QUIZ_VIEW_PATH) or not cmid.isdigit():
+            continue
+        for menu in cell.select(".action-menu"):
+            menu.decompose()
+        if re.search(r"\d", _text(cell)):
+            graded.add(cmid)
+    return {"recognized": table is not None, "graded_quizzes": graded}
+
+
 _JP_DT = re.compile(
     r"(20\d{2})年\s*(\d{1,2})月\s*(\d{1,2})日(?:[^\d]{0,16}?(\d{1,2}):(\d{2}))?"
 )
@@ -404,6 +436,7 @@ __all__ = [
     "parse_enrolled_course",
     "parse_forum_discussion",
     "parse_forum_discussions",
+    "parse_grade_report",
     "parse_japanese_datetime",
     "pluginfile_links",
 ]
