@@ -63,6 +63,9 @@ class MoodleReadOnlyClient:
             "/mod/assign/view.php",
             "/mod/forum/view.php",
             "/mod/forum/discuss.php",
+            # The student's own grade table: the only place a finished quiz
+            # shows without opening the quiz itself.
+            "/grade/report/user/index.php",
         }
     )
     _FILE_PREFIX = "/pluginfile.php/"
@@ -178,6 +181,10 @@ class MoodleReadOnlyClient:
 
     def fetch_course(self, course_id: int | str) -> str:
         return self.fetch_page("course/view.php", params={"id": str(course_id)})
+
+    def fetch_grade_report(self, course_id: int | str) -> str:
+        """The signed-in user's own grade table for one course (a view page)."""
+        return self.fetch_page("grade/report/user/index.php", params={"id": str(course_id)})
 
     @property
     def has_session_key(self) -> bool:
