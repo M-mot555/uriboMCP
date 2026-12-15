@@ -119,7 +119,7 @@ def _class_sessions(conn, first: date, last: date) -> list:
 
 
 def _timetable_code(idnumber: str | None) -> str | None:
-    """Timetable code inside a BEEF+ idnumber (characters 5-9, e.g. 3X007)."""
+    """Timetable code inside a BEEF+ idnumber (characters 5-9, e.g. 3X999)."""
     text = str(idnumber or "")
     return text[4:9] if len(text) >= 9 else None
 
