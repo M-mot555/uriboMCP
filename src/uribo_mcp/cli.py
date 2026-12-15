@@ -108,8 +108,8 @@ def _parser() -> argparse.ArgumentParser:
             "no attachment refers to and that are byte-identical to a referenced file are "
             "deleted; course material is never deleted automatically. Without --apply, "
             "none of --orphans/--logs/--history shows the plan of all three (--vacuum is "
-            "always explicit). --apply needs at least one of them: without one it changes "
-            "nothing and exits 2. --apply takes sync.lock and exits 2 while a sync is running."
+            "always explicit). --apply needs at least one of them or --vacuum: without one it "
+            "changes nothing and exits 2. --apply takes sync.lock and exits 2 while a sync is running."
         ),
     )
     prune.add_argument("--orphans", action="store_true", help="orphan cache files identical to a kept file")

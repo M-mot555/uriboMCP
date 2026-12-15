@@ -234,7 +234,7 @@ claude mcp remove uribo-mcp --scope user
 ユーザーが「容量が大きい」と言ったら、まず `uv run uribo-mcp storage`（読むだけ）で内訳を見せる。
 削減は `uv run uribo-mcp storage prune` で計画（対象フラグ無しなら 3 つ全部の計画）を出して見せ、ユーザーが了承した対象を
 `--orphans`・`--logs`・`--history` で明示して `--apply` を付ける（例: `storage prune --orphans --logs --history --apply`）。
-対象フラグ無しの `--apply` は何も消さず終了コード 2 で止まる。同期中の `--apply` も終了コード 2 で止まる（待ってやり直す）。消すのは「どの添付からも参照されず、参照中のファイルと
+対象フラグ（`--orphans`・`--logs`・`--history`・`--vacuum` のどれか）無しの `--apply` は何も消さず終了コード 2 で止まる。同期中の `--apply` も終了コード 2 で止まる（待ってやり直す）。消すのは「どの添付からも参照されず、参照中のファイルと
 同一のキャッシュファイル」、古いログ、古い履歴の行だけで、教材は消えない。`--vacuum` を足すとデータベースも詰める。
 古い学期の教材を別の場所へ移したいと言われたら、`uv run uribo-mcp storage archive --before 2025H2 --to <DIR>` で計画
 （科目ごとの件数・容量、推定の学期には `term_estimated: true`）を見せ、ユーザーが了承してから `--apply` を付ける。
