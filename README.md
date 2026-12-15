@@ -95,6 +95,8 @@ uv run uribo-mcp auth setup       # 大学アカウントをターミナルで�
 OCR は任意です。画像やスキャン PDF を読むには Tesseract（日本語データ）、PDF の OCR には
 加えて Poppler の `pdftoppm` を PATH に置きます。無くても文字入り PDF と Office 文書は読めます。
 
+Office 文書（docx / pptx / xlsx）は、展開後に読んだ合計が上限（`[documents]` の `max_file_bytes`、既定 100 MiB）を超えると `size_limit_exceeded` となり、本文は取り込まれません。
+
 ## MCP クライアントへ登録
 
 `uv run uribo-mcp setup` の出力にある `config_path` を使います。
