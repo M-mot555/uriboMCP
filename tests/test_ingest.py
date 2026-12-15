@@ -1,4 +1,5 @@
 import io
+import json
 import zipfile
 from pathlib import Path
 
@@ -153,6 +154,133 @@ def test_course_ingestor_keeps_known_name_when_page_title_is_idnumber(
             "SELECT course_name FROM courses WHERE idnumber='C1'"
         ).fetchone()
         assert course["course_name"] == "解析学"
+
+
+HEADER_PAGE = r"""
+<html><head><script>
+  _QuillUtil.courseContents.setJsonData("{\"ops\":[{\"insert\":\"\u6982\u8981\u306E\u672C\u6587\\n\"}]}", 'reference');
+  _QuillUtil.onlineContents.setJsonData("{\"ops\":[{\"insert\":\"\u6388\u696D\u60C5\u5831\u306E\u672C\u6587\\n\"}]}", 'reference');
+</script></head><body>
+<div class="course-header">
+  <div class="course-title-txt"><a class="course-info-txt link-txt" href="/lms/course?idnumber=C1">
+    <span>2026 後期</span><span>3X099</span><span>見出しの科目名</span></a></div>
+  <div class="contents-title"><div class="contents-title-txt">
+    <div class="course-view-title-txt"><span>担当</span><span>教員A,教員B</span></div>
+    <div class="course-view-title-txt"><span>開講学期</span><span class="subblock_form">後期/木曜日/３時限</span></div></div>
+    <div class="break"><div class="online-update-txt">更新日時:2026/09/28 12:11</div></div></div>
+</div>
+<article class="contents-material" data-module="material" data-content-id="1">
+  <a class="material-title" href="/lms/course/material?idnumber=C1&materialId=1">資料</a>
+</article>
+</body></html>
+"""
+NO_HEADER_PAGE = """
+<article class="contents-material" data-module="material" data-content-id="1">
+  <a class="material-title" href="/lms/course/material?idnumber=C1&materialId=1">資料</a>
+</article>
+"""
+
+
+class PageClient(FakeClient):
+    def __init__(self, html: str) -> None:
+        super().__init__()
+        self.html = html
+
+    def fetch_course(self, idnumber: str) -> str:
+        return self.html
+
+
+def _sync(settings, connection, html: str, **kwargs) -> dict:
+    return CourseIngestor(
+        settings=settings,
+        repository=Repository(connection),
+        client=PageClient(html),
+        pause=lambda: None,
+    ).sync_course(idnumber="C1", **kwargs)
+
+
+def _course_row(connection) -> dict:
+    return dict(connection.execute("SELECT * FROM courses WHERE idnumber='C1'").fetchone())
+
+
+def test_course_header_persisted(tmp_path: Path) -> None:
+    settings = load_settings(root=tmp_path)
+    with database(settings.paths.db_path) as connection:
+        _sync(settings, connection, HEADER_PAGE)
+        first = _course_row(connection)
+        assert first["course_name"] == "見出しの科目名"
+        assert first["course_code"] == "3X099"
+        assert first["academic_year"] == 2026
+        assert first["term"] == "後期"
+        assert json.loads(first["instructors_json"]) == ["教員A", "教員B"]
+        assert first["schedule_text"] == "木曜日 3 限"
+        assert first["summary"] == "概要の本文"
+        metadata = json.loads(first["metadata_json"])
+        assert metadata["online_info"] == "授業情報の本文"
+        assert metadata["online_updated_at"] == "2026-09-28T12:11"
+
+        # The same page again changes nothing, updated_at included.
+        _sync(settings, connection, HEADER_PAGE)
+        assert _course_row(connection) == first
+
+
+def test_course_header_missing_keeps_the_previous_year_and_term(tmp_path: Path) -> None:
+    settings = load_settings(root=tmp_path)
+    with database(settings.paths.db_path) as connection:
+        _sync(settings, connection, HEADER_PAGE)
+        first = _course_row(connection)
+
+        _sync(settings, connection, NO_HEADER_PAGE, known_name="時間割の科目名")
+        after = _course_row(connection)
+        assert after["course_name"] == "時間割の科目名"
+        for column in (
+            "course_code",
+            "academic_year",
+            "term",
+            "instructors_json",
+            "schedule_text",
+            "summary",
+            "metadata_json",
+        ):
+            assert after[column] == first[column], column
+
+
+def test_course_name_source_prefers_the_timetable_name(tmp_path: Path) -> None:
+    settings = load_settings(root=tmp_path)
+    with database(settings.paths.db_path) as connection:
+        _sync(settings, connection, HEADER_PAGE, known_name="時間割の科目名")
+        assert _course_row(connection)["course_name"] == "時間割の科目名"
+        names = {
+            row[0] for row in connection.execute("SELECT course_name FROM items")
+        }
+        assert names == {"時間割の科目名"}
+
+
+def test_course_name_source_prefers_the_timetable_name_over_a_page_heading(
+    tmp_path: Path,
+) -> None:
+    settings = load_settings(root=tmp_path)
+    page = '<h1 class="course-title">ページの科目名</h1>' + NO_HEADER_PAGE
+    with database(settings.paths.db_path) as connection:
+        _sync(settings, connection, page, known_name="時間割の科目名")
+        assert _course_row(connection)["course_name"] == "時間割の科目名"
+        assert {row[0] for row in connection.execute("SELECT course_name FROM items")} == {
+            "時間割の科目名"
+        }
+
+
+def test_course_name_source_uses_the_header_name_without_a_timetable_name(
+    tmp_path: Path,
+) -> None:
+    settings = load_settings(root=tmp_path)
+    with database(settings.paths.db_path) as connection:
+        _sync(settings, connection, HEADER_PAGE)
+        assert _course_row(connection)["course_name"] == "見出しの科目名"
+        names = {
+            row[0] for row in connection.execute("SELECT course_name FROM items")
+        }
+        assert names == {"見出しの科目名"}
+        assert "C1" not in names
 
 
 class NoDeadlineTestClient(FakeClient):

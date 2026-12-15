@@ -229,6 +229,47 @@ class Repository:
         self.conn.commit()
         return UpsertResult(id=int(existing["id"]), created=False, changed_fields=changed)
 
+    def ensure_course(
+        self,
+        source: str,
+        idnumber: str,
+        course_name: str,
+        source_url: str | None = None,
+    ) -> int:
+        """Make sure a course row exists and is available; return its id.
+
+        Inserts the row when it is missing, sets ``available`` back to 1 when it
+        was 0, and writes nothing else.  Callers that only know a course by its
+        name (the timetable) use this so they cannot blank the term, summary or
+        instructors that the course page filled in.
+        """
+        row = self.conn.execute(
+            "SELECT id, available FROM courses WHERE source=? AND idnumber=?",
+            (source, idnumber),
+        ).fetchone()
+        if row is None:
+            return self.upsert_course(
+                CourseRecord(
+                    source=source,
+                    idnumber=idnumber,
+                    course_name=course_name,
+                    source_url=source_url,
+                )
+            ).id
+        if not row["available"]:
+            now = utc_now()
+            self.conn.execute(
+                "UPDATE courses SET available=1, last_seen_at=?, updated_at=? WHERE id=?",
+                (now, now, row["id"]),
+            )
+            self.conn.commit()
+        return int(row["id"])
+
+    def get_course_row(self, source: str, idnumber: str) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT * FROM courses WHERE source=? AND idnumber=?", (source, idnumber)
+        ).fetchone()
+
     def upsert_item(self, item: ItemRecord | dict[str, Any]) -> UpsertResult:
         data = item.to_dict() if isinstance(item, ItemRecord) else dict(item)
         now = utc_now()

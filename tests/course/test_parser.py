@@ -350,3 +350,59 @@ def test_row_class_category_beats_words_in_the_title():
     assert rows["出席について"]["category"] == "announcement"
     assert rows["第3回課題.pdf"]["stable_id"].startswith("material/C1/")
     assert rows["出席について"]["stable_id"].startswith("announcement/C1/")
+
+
+# A synthetic course page title bar in the shape BEEF+ serves (values invented).
+COURSE_HEADER_HTML = r"""
+<html><head><script>
+  _QuillUtil.courseContents.setJsonData("{\"ops\":[{\"insert\":\"\u6982\u8981\u306E\u672C\u6587\\n\"}]}", 'reference');
+  _QuillUtil.onlineContents.setJsonData("{\"ops\":[{\"insert\":\"\u6388\u696D\u60C5\u5831\u306E\u672C\u6587\\n\"}]}", 'reference');
+</script></head><body>
+<form id="courseTopForm" method="get"><input type="hidden" name="idnumber" value="20263X0999001"/>
+<div class="course-header">
+  <div><div><div class="course-title-txt"><a class="course-info-txt link-txt" href="/lms/course?idnumber=20263X0999001">
+    <span>2026 後期</span><span>3X099</span><span>科目X</span></a></div></div></div>
+  <div class="contents-title">
+    <div class="contents-title-txt">
+      <div class="course-view-title-txt"><span>担当</span><span>教員A,教員B</span></div>
+      <div class="course-view-title-txt"><span>開講学期</span><span class="subblock_form">後期/木曜日/３時限</span></div></div>
+    <div class="contents-title-txt">コースの概要説明/Course Summary</div>
+    <div id="bodyEditor" class="break"></div></div>
+  <div class="contents-title"><div class="contents-title-txt">授業情報</div>
+    <div class="break"><div class="online-update-txt">更新日時:2026/09/28 12:11</div></div>
+    <div id="onlineBodyEditor" class="break"></div></div>
+</div></form></body></html>
+"""
+
+
+def test_course_header_is_read_from_the_title_bar_and_quill_scripts():
+    page = parse_course_page(COURSE_HEADER_HTML, idnumber="20263X0999001")
+    header = page["header"]
+    assert header["title"] == "科目X"
+    assert header["course_code"] == "3X099"
+    assert header["academic_year"] == 2026
+    assert header["term"] == "後期"
+    assert header["instructors"] == ["教員A", "教員B"]
+    assert header["schedule_text"] == "木曜日 3 限"
+    assert header["summary"] == "概要の本文"
+    assert header["online_info"] == "授業情報の本文"
+    assert header["online_updated_at"] == "2026-09-28T12:11"
+    # The page title is the course name, not the idnumber.
+    assert page["title"] == "科目X"
+
+
+def test_course_header_is_none_without_a_title_bar():
+    page = parse_course_page(COURSE_HTML, idnumber="20261X0161001")
+    assert page["header"] is None
+    assert page["title"] == "情報学序論"
+
+
+def test_course_header_keeps_missing_values_empty():
+    html = COURSE_HEADER_HTML.replace("_QuillUtil.courseContents", "_QuillUtil.other")
+    html = html.replace("<span>教員A,教員B</span>", "<span></span>")
+    html = html.replace("後期/木曜日/３時限", "集中")
+    header = parse_course_page(html, idnumber="20263X0999001")["header"]
+    assert header["summary"] is None
+    assert header["instructors"] == []
+    assert header["schedule_text"] is None
+    assert header["term"] == "後期"

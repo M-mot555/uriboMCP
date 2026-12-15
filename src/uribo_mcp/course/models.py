@@ -52,6 +52,9 @@ class CoursePage:
     title: str
     overview: str | None
     contents: tuple[CourseContent, ...]
+    # What the page's title bar shows (see ``parser._course_header``), or None
+    # when the page has no title bar.
+    header: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -59,4 +62,5 @@ class CoursePage:
             "title": self.title,
             "overview": self.overview,
             "contents": [content.to_dict() for content in self.contents],
+            "header": self.header,
         }

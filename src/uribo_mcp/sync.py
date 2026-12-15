@@ -726,17 +726,15 @@ def _sync_beef(
                 idnumber = row.get("idnumber")
                 if not idnumber or (limited and idnumber not in selected_courses):
                     continue
-                saved = repository.upsert_course(
-                    {
-                        "source": "beef",
-                        "idnumber": idnumber,
-                        "course_name": row["course_name"],
-                        "term": row.get("quarter"),
-                        "schedule_text": f"{row['day_of_week']}曜日 {row['period']}限",
-                        "source_url": f"{BASE}/lms/course?idnumber={idnumber}",
-                    }
+                # The timetable knows a course only by name. The course page
+                # (sync_course below) owns term, schedule and summary, so this
+                # must not write them.
+                course_lookup[idnumber] = repository.ensure_course(
+                    "beef",
+                    idnumber,
+                    row["course_name"],
+                    f"{BASE}/lms/course?idnumber={idnumber}",
                 )
-                course_lookup[idnumber] = saved.id
             missing_course_ids = (
                 []
                 if limited

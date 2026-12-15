@@ -326,3 +326,73 @@ def test_all_course_sync_keeps_course_pages_canonical_and_stores_the_rest(
     assert again["global_details_skipped"] == 1
     assert len(beef.client.details_fetched) == details
     assert _items(settings) == items
+
+
+def _full_course(idnumber: str) -> dict:
+    return {
+        "source": "beef",
+        "idnumber": idnumber,
+        "course_name": f"科目{idnumber}",
+        "course_code": "3X099",
+        "academic_year": 2026,
+        "term": "後期",
+        "instructors": ["教員A"],
+        "schedule_text": "木曜日 3 限",
+        "summary": "概要の本文",
+    }
+
+
+def test_ensure_course_writes_nothing_to_an_available_course(tmp_path: Path) -> None:
+    settings = load_settings(root=tmp_path)
+    with database(settings.paths.db_path) as conn:
+        repository = Repository(conn)
+        saved = repository.upsert_course(_full_course("C1"))
+        before = dict(conn.execute("SELECT * FROM courses WHERE id=?", (saved.id,)).fetchone())
+        changes = conn.total_changes
+
+        course_id = repository.ensure_course("beef", "C1", "別の名前", f"{BASE}/other")
+
+        assert course_id == saved.id
+        assert conn.total_changes == changes
+        assert dict(conn.execute("SELECT * FROM courses WHERE id=?", (saved.id,)).fetchone()) == before
+
+
+def test_ensure_course_inserts_a_missing_course_and_revives_an_unavailable_one(
+    tmp_path: Path,
+) -> None:
+    settings = load_settings(root=tmp_path)
+    with database(settings.paths.db_path) as conn:
+        repository = Repository(conn)
+        created = repository.ensure_course("beef", "NEW", "新しい科目", f"{BASE}/lms/course?idnumber=NEW")
+        row = conn.execute("SELECT * FROM courses WHERE id=?", (created,)).fetchone()
+        assert (row["course_name"], row["available"], row["term"], row["summary"]) == ("新しい科目", 1, None, None)
+
+        saved = repository.upsert_course(_full_course("C1"))
+        assert repository.mark_courses_missing(source="beef", seen_idnumbers=["NEW"]) == [saved.id]
+        assert conn.execute("SELECT available FROM courses WHERE id=?", (saved.id,)).fetchone()[0] == 0
+
+        assert repository.ensure_course("beef", "C1", "科目C1", f"{BASE}/x") == saved.id
+        row = conn.execute("SELECT * FROM courses WHERE id=?", (saved.id,)).fetchone()
+        assert row["available"] == 1
+        assert (row["term"], row["summary"], row["course_code"]) == ("後期", "概要の本文", "3X099")
+
+
+def test_ensure_course_from_the_timetable_keeps_term_and_summary(tmp_path: Path, beef: Beef) -> None:
+    settings = load_settings(root=tmp_path)
+    with database(settings.paths.db_path) as conn:
+        repository = Repository(conn)
+        repository.upsert_course(_full_course("C1"))
+        revived = repository.upsert_course(_full_course("C2"))
+        repository.mark_courses_missing(source="beef", seen_idnumbers=["C1"])
+        assert conn.execute("SELECT available FROM courses WHERE id=?", (revived.id,)).fetchone()[0] == 0
+
+    # The fake course pages have no title bar, so only the timetable and the
+    # stored row can supply these values.
+    sync_module._sync_beef(settings)
+
+    with database(settings.paths.db_path) as conn:
+        for idnumber in ("C1", "C2"):
+            row = conn.execute("SELECT * FROM courses WHERE idnumber=?", (idnumber,)).fetchone()
+            assert row["available"] == 1
+            assert (row["term"], row["summary"], row["academic_year"]) == ("後期", "概要の本文", 2026)
+            assert row["schedule_text"] == "木曜日 3 限"

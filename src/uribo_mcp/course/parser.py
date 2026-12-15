@@ -435,6 +435,73 @@ def _content_candidates(soup: BeautifulSoup) -> list[Tag]:
     return candidates
 
 
+_FULLWIDTH_DIGITS = str.maketrans("０１２３４５６７８９", "0123456789")
+_YEAR_TERM = re.compile(r"^(20\d{2})\s+(\S.*)$")
+_INSTRUCTOR_SEPARATORS = re.compile(r"[,，、]")
+
+
+def _schedule_text(value: str) -> str | None:
+    """Turn ``後期/木曜日/３時限`` (term/day/period) into ``木曜日 3 限``."""
+    parts = [_clean(part) for part in value.translate(_FULLWIDTH_DIGITS).split("/")]
+    if len(parts) < 3:
+        return None
+    day = next((part for part in parts[1:] if re.fullmatch(r"[月火水木金土日]曜日?", part)), None)
+    period = next((m.group(1) for part in parts[1:] if (m := re.fullmatch(r"(\d+)\s*(?:時限|限)", part))), None)
+    if not day or not period:
+        return None
+    return f"{day if day.endswith('曜日') else day + '曜日'} {period} 限"
+
+
+def _course_header(soup: BeautifulSoup, html: str) -> dict | None:
+    """Read the title bar of a BEEF+ course page (``.course-header``).
+
+    The bar shows ``年度 学期``, the timetable code and the course name in three
+    spans, then labelled fields (担当, 開講学期) and, as Quill scripts, the
+    course summary and the lesson information.  Returns ``None`` when the page
+    shows none of them, so a caller can tell "not read" from "empty".  A value
+    the page does not show is ``None`` (instructors: an empty list).
+    """
+    root = soup.select_one(".course-header") or soup
+    spans = [_text(span) for span in root.select(".course-title-txt a.course-info-txt > span")]
+    labelled: dict[str, Tag] = {}
+    for line in root.select(".course-view-title-txt"):
+        cells = line.find_all("span", recursive=False)
+        if len(cells) >= 2:
+            labelled.setdefault(_text(cells[0]), cells[1])
+    summary = quill_text(html, "courseContents")
+    online_info = quill_text(html, "onlineContents")
+    online_updated = _text(soup.select_one(".online-update-txt"))
+    if not (spans or labelled or summary or online_info):
+        return None
+
+    academic_year: int | None = None
+    term: str | None = None
+    if spans and (match := _YEAR_TERM.match(spans[0].translate(_FULLWIDTH_DIGITS))):
+        academic_year, term = int(match.group(1)), match.group(2).strip()
+    offered = _text(labelled.get("開講学期"))
+    if term is None and offered:
+        term = _clean(offered.split("/")[0]) or None
+    instructors = [
+        name
+        for raw in _INSTRUCTOR_SEPARATORS.split(_text(labelled.get("担当")))
+        if (name := _clean(raw))
+    ]
+    online_updated_at = None
+    if online_updated:
+        online_updated_at = _iso(online_updated) or re.sub(r"^更新日時[:：]\s*", "", online_updated) or None
+    return {
+        "title": (spans[2] if len(spans) > 2 else "") or None,
+        "course_code": (spans[1] if len(spans) > 1 else "") or None,
+        "academic_year": academic_year,
+        "term": term,
+        "instructors": instructors,
+        "schedule_text": _schedule_text(offered) if offered else None,
+        "summary": summary or None,
+        "online_info": online_info or None,
+        "online_updated_at": online_updated_at,
+    }
+
+
 def parse_course_page(html: str, *, idnumber: str | None = None, base_url: str = "https://beefplus.center.kobe-u.ac.jp") -> dict:
     """Parse a course page without side effects.
 
@@ -443,10 +510,11 @@ def parse_course_page(html: str, *, idnumber: str | None = None, base_url: str =
     """
     soup = BeautifulSoup(html, "html.parser")
     page_id = idnumber or (soup.select_one("input[name=idnumber]") or {}).get("value") or "unknown"
+    header = _course_header(soup, html)
     heading = soup.select_one("#courseName, .course-name, .course-title, h1")
-    title = _text(heading) or page_id
+    title = (header or {}).get("title") or _text(heading) or page_id
     overview_el = soup.select_one("#courseOverview, .course-overview, .course-description, .course-summary")
-    overview = _text(overview_el) or None
+    overview = _text(overview_el) or (header or {}).get("summary") or None
     contents: list[CourseContent] = []
     seen: set[str] = set()
     for element in _content_candidates(soup):
@@ -498,7 +566,7 @@ def parse_course_page(html: str, *, idnumber: str | None = None, base_url: str =
             available_from=available_from, available_until=until, submission_status=_row_status(element, category, raw_text), group_title=group_title or None,
             attachments=attachments, metadata=metadata,
         ))
-    return CoursePage(str(page_id), title, overview, tuple(contents)).to_dict()
+    return CoursePage(str(page_id), title, overview, tuple(contents), header).to_dict()
 
 
 def _contents_field(root: Tag) -> str | None:

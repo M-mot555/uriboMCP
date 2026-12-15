@@ -419,21 +419,14 @@ class CourseIngestor:
         """
         html = self.client.fetch_course(idnumber)
         page = parse_course_page(html, idnumber=idnumber, base_url=self.client.base_url)
-        parsed_name = str(page.get("title") or "").strip()
-        course_name = (
-            known_name
-            if not parsed_name or parsed_name == idnumber
-            else parsed_name
-        ) or idnumber
-        course_result = self.repository.upsert_course(
-            CourseRecord(
-                source=source,
-                idnumber=idnumber,
-                course_name=course_name,
-                summary=page.get("overview"),
-                source_url=f"{self.client.base_url}/lms/course?idnumber={idnumber}",
-            )
+        record = self._course_record(
+            page,
+            source=source,
+            idnumber=idnumber,
+            known_name=known_name,
         )
+        course_name = record.course_name
+        course_result = self.repository.upsert_course(record)
         course_id = course_result.id
         counts = {
             "course_id": course_id,
@@ -552,6 +545,79 @@ class CourseIngestor:
             ],
         )
         return counts
+
+    def _course_record(
+        self,
+        page: dict[str, Any],
+        *,
+        source: str,
+        idnumber: str,
+        known_name: str | None,
+    ) -> CourseRecord:
+        """Build the full course row a page describes.
+
+        A value the page does not show (no title bar, an empty field) keeps what
+        the row already holds, so one unreadable page does not blank the term or
+        summary stored by an earlier sync.
+
+        The name is the timetable's (``known_name``) when there is one: it is
+        copied into every item's ``course_name``, a tracked field, so changing
+        its origin would write a revision for every item.  The page's own name
+        is for courses the timetable does not list.
+        """
+        header = page.get("header") or {}
+        stored = self.repository.get_course_row(source, idnumber)
+
+        def kept(value: Any, column: str) -> Any:
+            if value is not None and value != []:
+                return value
+            return stored[column] if stored is not None else None
+
+        parsed_name = str(page.get("title") or "").strip()
+        if parsed_name == idnumber:
+            parsed_name = ""
+        stored_name = stored["course_name"] if stored is not None else None
+        course_name = (
+            known_name
+            or parsed_name
+            or (stored_name if stored_name != idnumber else None)
+            or idnumber
+        )
+        stored_metadata: dict[str, Any] = {}
+        if stored is not None:
+            try:
+                loaded = json.loads(stored["metadata_json"] or "{}")
+            except (TypeError, ValueError):
+                loaded = {}
+            stored_metadata = loaded if isinstance(loaded, dict) else {}
+        metadata = {
+            **stored_metadata,
+            **{
+                key: header[key]
+                for key in ("online_info", "online_updated_at")
+                if header.get(key) is not None
+            },
+        }
+        stored_instructors: list[str] = []
+        if stored is not None:
+            try:
+                loaded_names = json.loads(stored["instructors_json"] or "[]")
+            except (TypeError, ValueError):
+                loaded_names = []
+            stored_instructors = loaded_names if isinstance(loaded_names, list) else []
+        return CourseRecord(
+            source=source,
+            idnumber=idnumber,
+            course_name=course_name,
+            course_code=kept(header.get("course_code"), "course_code"),
+            academic_year=kept(header.get("academic_year"), "academic_year"),
+            term=kept(header.get("term"), "term"),
+            instructors=header.get("instructors") or stored_instructors,
+            schedule_text=kept(header.get("schedule_text"), "schedule_text"),
+            summary=kept(header.get("summary") or page.get("overview"), "summary"),
+            source_url=f"{self.client.base_url}/lms/course?idnumber={idnumber}",
+            metadata=metadata,
+        )
 
     def sync_item_attachments(
         self,
