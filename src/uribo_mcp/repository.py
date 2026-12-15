@@ -17,6 +17,7 @@ from typing import Any
 from uribo_mcp.errors import ContentNotFound, ExportPathError
 from uribo_mcp.legacy.common import is_done_effective
 from uribo_mcp.models import AttachmentRecord, CourseRecord, ItemRecord, UpsertResult
+from uribo_mcp.terms import effective_term
 
 TRACKED_ITEM_FIELDS = (
     "category",
@@ -63,6 +64,12 @@ COURSE_SUMMARY_FIELDS = (
 )
 DEFAULT_SNIPPET_CHARS = 300
 
+# The syllabus a course is joined to: same year and timetable code; a fetched page first.
+_BEST_SYLLABUS_ROWID = """SELECT s2.rowid FROM syllabi s2
+       WHERE s2.academic_year = {alias}.academic_year AND s2.course_code = {alias}.course_code
+       ORDER BY (s2.http_status = 200) DESC, s2.shozoku_code LIMIT 1"""
+_SYLLABUS_JOIN_COLUMNS = ("syl_url", "syl_status", "syl_updated", "syl_fields", "syl_shozoku")
+
 
 def utc_now() -> str:
     return datetime.now(UTC).replace(microsecond=0).isoformat()
@@ -81,6 +88,15 @@ def normalize_search(text: str | None) -> str:
         return ""
     value = unicodedata.normalize("NFKC", text).casefold()
     return re.sub(r"\s+", " ", value).strip()
+
+
+def _loads_object(text: str | None) -> dict[str, Any]:
+    """A JSON object column, or ``{}`` when it is empty or not an object."""
+    try:
+        value = json.loads(text) if text else {}
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
 
 
 def _row_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -635,12 +651,127 @@ class Repository:
     def list_courses(
         self, *, available_only: bool = True, fields: str = "full"
     ) -> list[dict[str, Any]]:
+        """Courses, with the public syllabus joined at read time (design D11).
+
+        ``courses`` is never written for this: BEEF+ upserts would overwrite it.  The
+        join key is ``(academic_year, course_code)``; when several faculties hold a
+        row for it, one that was fetched (200) comes first.  With ``fields="full"``
+        the term is the course's effective term (design D6) and ``term_estimated``,
+        ``shozoku_code`` and ``syllabus`` are added; ``summary`` keeps its columns.
+        """
         fields = _check_fields(fields)
-        sql = "SELECT * FROM courses"
+        sql = f"""SELECT c.*, s.url AS syl_url, s.http_status AS syl_status,
+                         s.last_updated AS syl_updated, s.fields_json AS syl_fields,
+                         COALESCE(s.shozoku_code, (
+                             SELECT r.shozoku_code FROM registered_courses r
+                             WHERE r.academic_year = c.academic_year
+                               AND r.course_code = c.course_code
+                             ORDER BY r.shozoku_code LIMIT 1)) AS syl_shozoku
+                  FROM courses c
+                  LEFT JOIN syllabi s ON s.rowid = ({_BEST_SYLLABUS_ROWID.format(alias="c")})"""
         if available_only:
-            sql += " WHERE available=1"
-        sql += " ORDER BY academic_year DESC, term, course_name"
-        return [self._public_course(row, fields=fields) for row in self.conn.execute(sql)]
+            sql += " WHERE c.available=1"
+        sql += " ORDER BY c.academic_year DESC, c.term, c.course_name"
+        courses = []
+        for row in self.conn.execute(sql):
+            out = self._public_course(row, fields=fields)
+            if fields == "full":  # a summary row only holds its own columns
+                out.update(self._syllabus_columns(out))
+            courses.append(out)
+        return courses
+
+    @staticmethod
+    def _syllabus_columns(course: dict[str, Any]) -> dict[str, Any]:
+        """Replace the joined ``syl_*`` columns of a full course by the public keys."""
+        raw = {key: course.pop(key, None) for key in _SYLLABUS_JOIN_COLUMNS}
+        syllabus_fields = _loads_object(raw["syl_fields"]).get("fields")
+        syllabus_term = syllabus_fields.get("開講区分") if isinstance(syllabus_fields, dict) else None
+        effective = effective_term({**course, "syllabus_term": syllabus_term})
+        return {
+            "academic_year": effective.academic_year,
+            "term": effective.term,
+            "term_estimated": effective.term_estimated,
+            "shozoku_code": raw["syl_shozoku"],
+            "syllabus": (
+                {
+                    "url": raw["syl_url"],
+                    "http_status": raw["syl_status"],
+                    "last_updated": raw["syl_updated"],
+                }
+                if raw["syl_status"] is not None
+                else None
+            ),
+        }
+
+    def get_syllabus(self, query: str | int) -> dict[str, Any]:
+        """The public syllabus of a course given by name, id or timetable code.
+
+        The course is found as ``find_course`` does; a course known only from the
+        registered-course list (no BEEF+ row yet) is found by timetable code or name.
+        ``syllabus`` is ``None`` while no page was recorded for the course.
+        """
+        course = self.find_course(query)
+        year: int | None = None
+        code: str | None = None
+        if course is not None:
+            year, code = course.get("academic_year"), course.get("course_code")
+        else:
+            registered = self._registered_course(str(query))
+            if registered is None:
+                return {"found": False, "query": query}
+            course = registered
+            year, code = registered["academic_year"], registered["course_code"]
+        row = (
+            self.conn.execute(
+                """SELECT * FROM syllabi WHERE academic_year=? AND course_code=?
+                   ORDER BY (http_status=200) DESC, shozoku_code LIMIT 1""",
+                (int(year), code),
+            ).fetchone()
+            if year is not None and code
+            else None
+        )
+        if row is None:
+            return {"found": True, "course": course, "syllabus": None}
+        stored = _loads_object(row["fields_json"])
+        fields = stored.get("fields")
+        instructors = stored.get("instructors")
+        return {
+            "found": True,
+            "course": course,
+            "syllabus": {
+                "url": row["url"],
+                "http_status": row["http_status"],
+                "fetched_at": row["fetched_at"],
+                "last_updated": row["last_updated"],
+                "fields": fields if isinstance(fields, dict) else {},
+                "instructors": instructors if isinstance(instructors, list) else [],
+            },
+        }
+
+    def _registered_course(self, query: str) -> dict[str, Any] | None:
+        """A ``registered_courses`` row by timetable code, else by (part of) the name."""
+        needle = normalize_search(query)
+        if not needle:
+            return None
+        rows = self.conn.execute(
+            "SELECT * FROM registered_courses ORDER BY academic_year DESC, course_code"
+        ).fetchall()
+        for match in (
+            lambda row: normalize_search(row["course_code"]) == needle,
+            lambda row: needle in normalize_search(row["course_name"]),
+        ):
+            for row in rows:
+                if match(row):
+                    return {
+                        "academic_year": row["academic_year"],
+                        "shozoku_code": row["shozoku_code"],
+                        "course_code": row["course_code"],
+                        "course_name": row["course_name"],
+                        "schedule_text": row["schedule_text"],
+                        "term": row["term_label"],
+                        "source": "uribo",
+                    }
+        return None
 
     def find_course(self, query: str | int) -> dict[str, Any] | None:
         if isinstance(query, int) or str(query).isdigit():

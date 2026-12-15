@@ -36,7 +36,10 @@ BEEF+、BEEF+ Venture、システム情報学部、学年暦PDF、Newsnet、
   履修科目一覧、`get_today`・`get_week` の教室の補完と `class_changes`、1 同期 12 件までの GET（合成ページと偽の driver で検証）
 - 同期jobの多重起動防止、構造化結果保存
 - 旧DBの非破壊データ移行（資格情報・Cookieは対象外）
-- 実stdioハンドシェイクと23ツールの列挙
+- 公開シラバス（`get_syllabus`・`list_courses` への結び付け・開講区分からの学期）: 壊れた閉じタグ・charset の無い UTF-8 の合成ページの読み取り、
+  Cookie を送らないこと、1 科目 1 回（404 も記録）、1 同期 20 件までの GET、今回の取得で見えなかった行は取りに行かないこと、
+  スキーマ v2 → v3 の移行（合成ページと偽の session で検証。実ページは未確認）
+- 実stdioハンドシェイクと24ツールの列挙
 - 日本語・空白を含む絶対パスでの3クライアント設定生成
 - wheel/sdistビルド、MCPB schema検証・pack・再読込
 

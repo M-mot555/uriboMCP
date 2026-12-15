@@ -81,7 +81,7 @@ uv run uribo-mcp auth setup       # 大学アカウントをターミナルで�
 | ID | 内容 | 既定 |
 | --- | --- | --- |
 | `beef` | BEEF+ の授業資料・課題・お知らせ・時間割 | 常に有効 |
-| `uribo` | うりぼーネットの掲示・休講補講（今週と翌週）・履修科目一覧 | 有効 |
+| `uribo` | うりぼーネットの掲示・休講補講（今週と翌週）・履修科目一覧と、その科目の公開シラバス（ログイン不要。1 科目 1 学期に 1 回だけ取得） | 有効 |
 | `csi` | システム情報学部サイトの在学生向けお知らせ | 無効 |
 | `pdf_calendar` | 学年暦 | 有効 |
 | `newsnet` | 神戸大学ニュースネット | 有効 |
@@ -214,7 +214,7 @@ CLI だけの機能で、MCP ツールには出しません。
 `get_course` `search_items` `mark_done` `get_source_health`
 
 授業と教材:
-`list_courses` `list_course_content` `get_course_content` `search_course_content`
+`list_courses` `get_syllabus` `list_course_content` `get_course_content` `search_course_content`
 `read_document` `build_study_context` `export_materials` `get_changes`
 `get_notifications` `acknowledge_notifications` `start_refresh` `get_refresh_status`
 

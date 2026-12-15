@@ -438,9 +438,9 @@ def _tables(conn: sqlite3.Connection) -> set[str]:
 def test_schema_v2_migrates_a_v1_database(tmp_path: Path, readonly: bool) -> None:
     path = tmp_path / "data.db"
     counts = _make_v1(path)
-    assert SCHEMA_VERSION == 2
+    assert SCHEMA_VERSION >= 2
     with database(path, readonly=readonly) as conn:
-        assert db.schema_version(conn) == 2
+        assert db.schema_version(conn) == SCHEMA_VERSION
         assert {"class_sessions", "registered_courses"} <= _tables(conn)
         assert {t: conn.execute(f"SELECT count(*) FROM {t}").fetchone()[0] for t in _V1_COUNTS} == counts
         assert conn.execute("SELECT count(*) FROM class_sessions").fetchone()[0] == 0
@@ -459,9 +459,58 @@ def test_schema_v2_survives_an_old_version_written_back(tmp_path: Path) -> None:
         conn.execute("UPDATE schema_meta SET value='1' WHERE key='schema_version'")
         conn.commit()
     with database(path) as conn:
-        assert db.schema_version(conn) == 2
+        assert db.schema_version(conn) == SCHEMA_VERSION
         assert conn.execute("SELECT count(*) FROM class_sessions").fetchone()[0] == 1
         assert conn.execute("SELECT count(*) FROM registered_courses").fetchone()[0] == 1
+
+
+def _make_v2(path: Path) -> dict[str, int]:
+    """A database as schema v2 left it: class_sessions and registered_courses, no syllabi."""
+    with database(path) as conn:
+        _seed_items(conn)
+        conn.execute("INSERT INTO courses(source, idnumber, course_name) VALUES ('beef', 'c1', '科目A')")
+        conn.execute(
+            "INSERT INTO class_sessions(date, period, course_code, status) VALUES ('2026-12-16', 2, '3X999', 'kyuko')"
+        )
+        conn.execute(
+            "INSERT INTO registered_courses(academic_year, shozoku_code, course_code) VALUES (2026, '15', '3X999')"
+        )
+        conn.execute("DROP TABLE syllabi")
+        conn.execute("UPDATE schema_meta SET value='2' WHERE key='schema_version'")
+        conn.commit()
+        return {
+            table: conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+            for table in ("items", "courses", "class_sessions", "registered_courses")
+        }
+
+
+@pytest.mark.parametrize("readonly", [False, True])
+def test_schema_v3_migrates_a_v2_database(tmp_path: Path, readonly: bool) -> None:
+    path = tmp_path / "data.db"
+    counts = _make_v2(path)
+    assert SCHEMA_VERSION == 3
+    with database(path, readonly=readonly) as conn:
+        assert db.schema_version(conn) == 3
+        assert "syllabi" in _tables(conn)
+        assert conn.execute("SELECT count(*) FROM syllabi").fetchone()[0] == 0
+        assert {
+            t: conn.execute(f"SELECT count(*) FROM {t}").fetchone()[0] for t in counts
+        } == counts
+
+
+def test_schema_v3_survives_an_old_version_written_back(tmp_path: Path) -> None:
+    """v2 code writes schema_version=2 back but leaves the syllabi table and its rows."""
+    path = tmp_path / "data.db"
+    with database(path) as conn:
+        conn.execute(
+            "INSERT INTO syllabi(academic_year, shozoku_code, course_code, http_status) "
+            "VALUES (2026, '15', '3X999', 200)"
+        )
+        conn.execute("UPDATE schema_meta SET value='2' WHERE key='schema_version'")
+        conn.commit()
+    with database(path) as conn:
+        assert db.schema_version(conn) == 3
+        assert conn.execute("SELECT count(*) FROM syllabi").fetchone()[0] == 1
 
 
 def test_readonly_database_reads_under_writer_lock(tmp_path: Path) -> None:

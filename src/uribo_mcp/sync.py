@@ -496,7 +496,12 @@ def _sync_uribo(settings: Settings) -> dict[str, Any]:
         result = {"created": 0, "updated": 0, "unchanged": 0, "unavailable": 0, "complete": False}
     errors.extend(failures)
     result["class_sessions"] = _store_class_sessions(settings, pages, errors)
-    result["registered_courses"] = _store_registered_courses(settings, pages, errors)
+    seen_courses: list[tuple[int, str, str]] = []
+    result["registered_courses"] = _store_registered_courses(
+        settings, pages, errors, seen=seen_courses
+    )
+    # Last, so that a syllabus problem never keeps the Uribo-net data above from being stored.
+    result["syllabi"] = _fetch_syllabi(settings, seen_courses)
     if errors:
         raise UriboPageError("; ".join(errors))
     return result
@@ -590,8 +595,18 @@ def _store_class_sessions(settings: Settings, pages, errors: list[str]) -> dict[
     return summary
 
 
-def _store_registered_courses(settings: Settings, pages, errors: list[str]) -> dict[str, Any]:
-    """Upsert the portfolio's registered courses; rows are never deleted here."""
+def _store_registered_courses(
+    settings: Settings,
+    pages,
+    errors: list[str],
+    *,
+    seen: list[tuple[int, str, str]] | None = None,
+) -> dict[str, Any]:
+    """Upsert the portfolio's registered courses; rows are never deleted here.
+
+    The keys ``(academic_year, shozoku_code, course_code)`` read in this fetch are
+    appended to ``seen``: rows of earlier terms that stay in the table are not in it.
+    """
     from uribo_mcp.legacy.uribo import UriboPageError, parse_portfolio
 
     errors.extend(pages.portfolio_failures)
@@ -627,7 +642,91 @@ def _store_registered_courses(settings: Settings, pages, errors: list[str]) -> d
                     for c in portfolio.courses
                 ],
             )
+    if seen is not None:
+        seen.extend(
+            (c["academic_year"], c["shozoku_code"], c["course_code"]) for c in portfolio.courses
+        )
     return {"seen": len(portfolio.courses), "term_label": portfolio.term_label}
+
+
+def _syllabus_session():
+    """The session public syllabus pages are fetched with (no cookie, no sign-in)."""
+    from uribo_mcp.legacy.syllabus import new_session
+
+    return new_session()
+
+
+def _syllabus_pause(settings: Settings) -> None:
+    time.sleep(settings.sync.request_interval_seconds)
+
+
+def _fetch_syllabi(settings: Settings, keys: list[tuple[int, str, str]]) -> dict[str, Any]:
+    """Fetch the public syllabus of each course seen in this sync that has none yet (D11).
+
+    A page is requested once per course and term: the result is stored whatever the
+    HTTP status (404 included) and the key is never requested again.  At most
+    ``MAX_SYLLABUS_REQUESTS`` pages per sync, ``request_interval_seconds`` apart.
+    A network error stores nothing (the course is retried next time) and ends the
+    batch.  Nothing here raises for a syllabus problem: the sync status is unaffected.
+    """
+    import requests
+
+    from uribo_mcp.legacy.syllabus import (
+        MAX_SYLLABUS_REQUESTS,
+        fetch_syllabus,
+        parse_syllabus,
+        valid_key,
+    )
+
+    summary: dict[str, Any] = {
+        "fetched": 0,
+        "ok": 0,
+        "http_errors": 0,
+        "pending": 0,
+        "network_error": None,
+    }
+    unique = list(dict.fromkeys(key for key in keys if valid_key(*key)))
+    if not unique:
+        return summary
+    with database(settings.paths.db_path) as conn:
+        known = {
+            (r["academic_year"], r["shozoku_code"], r["course_code"])
+            for r in conn.execute("SELECT academic_year, shozoku_code, course_code FROM syllabi")
+        }
+    todo = [key for key in unique if key not in known]
+    batch = todo[:MAX_SYLLABUS_REQUESTS]
+    summary["pending"] = len(todo) - len(batch)
+    if not batch:
+        return summary
+    session = _syllabus_session()
+    for year, shozoku, code in batch:
+        _syllabus_pause(settings)
+        try:
+            fetched = fetch_syllabus(session, year, shozoku, code)
+        except requests.RequestException as exc:
+            summary["network_error"] = type(exc).__name__
+            summary["pending"] += len(batch) - summary["fetched"]
+            break
+        parsed = parse_syllabus(fetched.content) if fetched.content is not None else None
+        with database(settings.paths.db_path) as conn, conn:
+            conn.execute(
+                """INSERT OR IGNORE INTO syllabi(academic_year, shozoku_code, course_code, url,
+                       http_status, fetched_at, last_updated, fields_json)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                (
+                    year,
+                    shozoku,
+                    code,
+                    fetched.url,
+                    fetched.http_status,
+                    utc_now(),
+                    parsed.last_updated if parsed else None,
+                    canonical_json(parsed.to_json_value() if parsed else {}),
+                ),
+            )
+        summary["fetched"] += 1
+        summary["ok" if fetched.http_status == 200 else "http_errors"] += 1
+    return summary
 
 
 def _sync_mail(settings: Settings) -> dict[str, Any]:

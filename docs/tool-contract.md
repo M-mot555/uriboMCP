@@ -42,6 +42,23 @@ source_id は `kyuko/{YYYYMMDD}/{時限}/{時間割コード}`、題名は「【
 （年度・時間割所属コード・時間割コード・科目名・曜日時限・学期）に追記・更新します（詳細画面は開きません）。
 1 回の同期でうりぼーネットに出す GET は、ログインが無ければ 12 件までです。
 
+公開シラバスは、同期の最後（`uribo` の最後の段階）に、今回の取得で見えた履修科目の
+`https://kym22-web.ofc.kobe-u.ac.jp/kobe_syllabus/{年度}/{所属}/data/{年度}_{コード}.html` のうち、
+表 `syllabi` にまだ行が無いものだけを GET します（ログインも Cookie も使わず、間隔は `request_interval_seconds`
+以上、1 回の同期で最大 20 件）。結果は HTTP ステータスとともに必ず 1 行記録し（404 も同じ）、二度と取りに行きません。
+今回の取得で見えなかった前の学期の行（`registered_courses` に残っているもの）は取りに行きません。
+タイムアウトなどで記録できなかった科目は次の同期で再試行します。シラバスの失敗は `uribo` の status に影響しません。
+`syllabi` はスキーマ v3 で追加されました（v2 の DB は開くと v3 になり、既存の行は変わりません）。
+
+`get_syllabus(course)` は授業名・授業ID・時間割コードで科目を引き、保存済みのシラバス
+`{found, course, syllabus:{url, http_status, fetched_at, last_updated, fields:{見出し: 本文}, instructors:[{name, affiliation}], truncated}}`
+を返します（取得はしません。まだ無ければ `syllabus` は `null`、取得済みの 404 は `http_status` と空の `fields`）。
+`fields` は合計 `max_text_chars` 文字で切り、切ったときは `truncated` が `true` です。
+`list_courses`（`fields="full"`）は、科目の `academic_year` と時間割コードで `syllabi` を読み出し時に結び付け（`courses` には書きません）、
+`syllabus`（`{url, http_status, last_updated}` または `null`）と `shozoku_code` を足します。学期は
+`courses` の値 → シラバスの「開講区分」 → BEEF+ の idnumber からの推定の順で求め、`academic_year`・`term` にその値を入れます。
+推定のときだけ `term_estimated` が `true` です。`fields="summary"` の項目は変わりません。
+
 `get_today` の `timetable[]` は、`room` が空なら同じ日・同じ時間割コードの `class_sessions` の教室で補い、
 `status`（その枠の状態。うりぼーネットに無ければ `null`）を持ちます。`class_changes[]` は当日の
 `kaiko` 以外のセルの一覧です（`date, weekday, period, start, course_code, course_name, status,

@@ -253,9 +253,23 @@ CREATE TABLE IF NOT EXISTS registered_courses (
     last_seen_at TEXT,
     PRIMARY KEY(academic_year, shozoku_code, course_code)
 );
+
+-- v3: public syllabus pages, one row per course and term, written whether or not
+-- the page existed (http_status) so that a page is requested only once.
+CREATE TABLE IF NOT EXISTS syllabi (
+    academic_year INTEGER NOT NULL,
+    shozoku_code TEXT NOT NULL,
+    course_code TEXT NOT NULL,
+    url TEXT,
+    http_status INTEGER,
+    fetched_at TEXT,
+    last_updated TEXT,
+    fields_json TEXT NOT NULL DEFAULT '{}',
+    PRIMARY KEY(academic_year, shozoku_code, course_code)
+);
 """
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 # Readers never wait on the WAL writer, so a short timeout only bounds abnormal cases.
 READ_BUSY_TIMEOUT_S = 5
