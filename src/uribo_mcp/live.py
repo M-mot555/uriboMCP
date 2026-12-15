@@ -111,9 +111,13 @@ def _login_once(driver, start_url: str, expected_host: str) -> None:
 
 
 def _url_label(url: str) -> str:
-    """Host and path only; SAML/OIDC query strings never go into messages."""
+    """Host, port and path only; SAML/OIDC query strings and user info never go into messages."""
     parsed = urlparse(str(url))
-    return f"{parsed.netloc}{parsed.path}"
+    try:
+        port = f":{parsed.port}" if parsed.port else ""
+    except ValueError:  # not a number or out of range
+        port = ""
+    return f"{parsed.hostname or ''}{port}{parsed.path}"
 
 
 def _form_shown_again(driver, submitted_field) -> bool:

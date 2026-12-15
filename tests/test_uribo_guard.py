@@ -95,6 +95,25 @@ def test_guarded_get_refuses_other_events_and_flows(url: str) -> None:
     assert driver.opened == [] and paced == []
 
 
+@pytest.mark.parametrize(
+    "url, shown",
+    [
+        (f"https://alice:s3cretpw@{HOST}/campusweb/?SAMLRequest=zzz", f"{HOST}/campusweb/"),
+        (f"https://alice@{HOST}:8443/campusweb/", f"{HOST}:8443/campusweb/"),
+        (f"https://:onlypw@{HOST}/campusweb/", f"{HOST}/campusweb/"),
+        (f"https://alice:s3cretpw@{HOST}:notaport/campusweb/", f"{HOST}/campusweb/"),
+    ],
+)
+def test_a_refused_url_is_shown_without_user_info_or_query(url: str, shown: str) -> None:
+    with pytest.raises(PermissionError) as caught:
+        live.guarded_get(_Recorder(), url)
+    message = str(caught.value)
+    assert message.endswith(shown), message
+    for secret in ("alice", "s3cretpw", "onlypw", "SAMLRequest"):
+        assert secret not in message, message
+    assert live._url_label(url) == shown
+
+
 # ------------------------------------------------------------------ fake site
 AUTH_ERROR = """<html><head><title>認証エラー</title>
 <script>function logout(){ location.href = "/Shibboleth.sso/Logout"; }</script></head>
