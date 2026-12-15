@@ -12,6 +12,12 @@ from uribo_mcp.errors import ConfigurationError
 
 ENV_CONFIG = "URIBO_MCP_CONFIG"
 
+# Freshness thresholds (hours) used by ``get_source_health`` (design D12).
+# ``beef`` and ``moodle`` cover the 23:00-08:00 gap of the scheduled sync; the
+# rest syncs daily.  ``[sync.freshness_hours]`` overrides individual sources or
+# ``default``.
+DEFAULT_FRESHNESS_HOURS: dict[str, float] = {"beef": 10.0, "moodle": 10.0, "default": 26.0}
+
 
 def _as_path(root: Path, raw: str | Path) -> Path:
     path = Path(raw).expanduser()
@@ -53,6 +59,9 @@ class SyncSettings:
     request_interval_seconds: float = 3.0
     source_interval_seconds: float = 5.0
     job_stale_hours: int = 6
+    freshness_hours: dict[str, float] = field(
+        default_factory=lambda: dict(DEFAULT_FRESHNESS_HOURS)
+    )
 
 
 @dataclass(frozen=True)
@@ -107,6 +116,20 @@ def _section(data: dict[str, Any], name: str) -> dict[str, Any]:
     return value
 
 
+def _freshness_hours(raw: Any) -> dict[str, float]:
+    """Merge the ``[sync.freshness_hours]`` table over the D12 defaults."""
+    if not isinstance(raw, dict):
+        raise ConfigurationError("sync.freshness_hours must be a TOML table")
+    merged = dict(DEFAULT_FRESHNESS_HOURS)
+    for key, value in raw.items():
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+            raise ConfigurationError(
+                f"sync.freshness_hours.{key} must be a positive number of hours"
+            )
+        merged[str(key)] = float(value)
+    return merged
+
+
 def load_settings(config_path: str | Path | None = None, *, root: Path | None = None) -> Settings:
     """Load TOML configuration with safe defaults rooted at the project directory."""
     root = (root or Path.cwd()).resolve()
@@ -138,6 +161,7 @@ def load_settings(config_path: str | Path | None = None, *, root: Path | None = 
         request_interval_seconds=float(sync.get("request_interval_seconds", 3.0)),
         source_interval_seconds=float(sync.get("source_interval_seconds", 5.0)),
         job_stale_hours=int(sync.get("job_stale_hours", 6)),
+        freshness_hours=_freshness_hours(sync.get("freshness_hours", {})),
     )
     if (
         sync_settings.request_interval_seconds < 0

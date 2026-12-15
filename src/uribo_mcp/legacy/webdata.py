@@ -6,8 +6,11 @@ connection.  The host schema only needs the legacy ``items``, ``timetable``,
 """
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from collections.abc import Iterable
+from datetime import UTC, datetime, timedelta
 from typing import Any
+
+from uribo_mcp.config import DEFAULT_FRESHNESS_HOURS
 
 from .common import (
     ACTIONABLE_CATEGORIES,
@@ -155,13 +158,101 @@ def get_course_related(conn, course_names: list[str], *, announcement_limit: int
     return {"open_actionable": open_items, "announcements": announcements, "notes": get_course_notes(conn, course_names), "course_links": links, "total": len(open_items) + len(announcements)}
 
 
-def get_source_health(conn) -> list[dict]:
-    rows = conn.execute("SELECT source,status,new_items,error_message,run_at FROM scrape_log ORDER BY run_at DESC").fetchall(); seen = set(); result = []
+def _age_hours(
+    last_ok_at: str | None, now: datetime, threshold: float
+) -> tuple[float | None, bool]:
+    """Return ``(age_hours, stale)`` for one source.
+
+    ``age_hours`` is ``None`` (and the source is stale) when there is no
+    successful run.  ``age_hours`` is rounded to two decimals for display;
+    ``stale`` compares the exact age with the threshold (equal is not stale).
+    """
+    last_ok = parse_dt(last_ok_at)
+    if last_ok is None:
+        return None, True
+    if last_ok.tzinfo is None:
+        last_ok = last_ok.replace(tzinfo=UTC)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=UTC)
+    hours = (now - last_ok).total_seconds() / 3600
+    return round(hours, 2), hours > threshold
+
+
+def _freshness_fields(conn, source: str, now: datetime, thresholds: dict[str, float]) -> dict[str, Any]:
+    threshold = float(
+        thresholds.get(source, thresholds.get("default", DEFAULT_FRESHNESS_HOURS["default"]))
+    )
+    # MAX(run_at) WHERE status='ok' uses idx_scrape_log_source (design D12).
+    row = conn.execute(
+        "SELECT MAX(run_at) FROM scrape_log WHERE source=? AND status='ok'", (source,)
+    ).fetchone()
+    last_ok_at = row[0] if row else None
+    age_hours, stale = _age_hours(last_ok_at, now, threshold)
+    return {
+        "last_ok_at": last_ok_at,
+        "age_hours": age_hours,
+        "stale": stale,
+        "stale_after_hours": threshold,
+    }
+
+
+def get_source_health(
+    conn,
+    *,
+    freshness_hours: dict[str, float] | None = None,
+    enabled_sources: Iterable[str] | None = None,
+    now: datetime | None = None,
+) -> list[dict]:
+    """Latest ``scrape_log`` row per source, plus freshness fields (D12, F-4).
+
+    The legacy keys (``source``, ``status``, ``new_items``, ``error_message``,
+    ``run_at``) keep their meaning.  ``last_ok_at`` is the newest ``status='ok'``
+    row, so an error as the latest row does not hide the last success.
+    ``age_hours`` is ``None`` when a source never succeeded, and such a source
+    is stale.  Enabled sources without any row are listed too (stale=true).
+    Sources that are not enabled stay in the list with ``enabled=false``;
+    ``health_summary`` keeps them out of its ``stale`` count.  When
+    ``enabled_sources`` is ``None`` every recorded source counts as enabled and
+    no extra rows are added.
+    """
+    thresholds = DEFAULT_FRESHNESS_HOURS if freshness_hours is None else freshness_hours
+    enabled = None if enabled_sources is None else list(dict.fromkeys(enabled_sources))
+    current = now or datetime.now(UTC)
+    result: list[dict] = []
+    seen: set[str] = set()
+    rows = conn.execute(
+        "SELECT source,status,new_items,error_message,run_at FROM scrape_log "
+        "ORDER BY run_at DESC, id DESC"
+    ).fetchall()
     for row in rows:
-        if row["source"] in seen: continue
-        seen.add(row["source"]); result.append(dict(row))
+        source = row["source"]
+        if source in seen:
+            continue
+        seen.add(source)
+        result.append(
+            dict(row)
+            | _freshness_fields(conn, source, current, thresholds)
+            | {"enabled": enabled is None or source in enabled}
+        )
+    for source in sorted(set(enabled or ()) - seen):
+        result.append(
+            {
+                "source": source,
+                "status": None,
+                "new_items": 0,
+                "error_message": None,
+                "run_at": None,
+            }
+            | _freshness_fields(conn, source, current, thresholds)
+            | {"enabled": True}
+        )
     return result
 
 
 def health_summary(health: list[dict], now: datetime | None = None) -> dict[str, int]:
-    return {"ok": sum(x.get("status") == "ok" for x in health), "error": sum(x.get("status") == "error" for x in health), "total": len(health)}
+    return {
+        "ok": sum(x.get("status") == "ok" for x in health),
+        "error": sum(x.get("status") == "error" for x in health),
+        "total": len(health),
+        "stale": sum(bool(x.get("stale")) and x.get("enabled") is not False for x in health),
+    }

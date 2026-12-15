@@ -14,6 +14,11 @@ enabled_sources = ["beef", "uribo", "pdf_calendar", "newsnet", "moodle"]
 request_interval_seconds = 3.0
 source_interval_seconds = 5.0
 job_stale_hours = 6
+# Freshness thresholds in hours for get_source_health (defaults: beef and moodle
+# 10, everything else 26).  Keys are source names or "default".
+# [sync.freshness_hours]
+# beef = 10
+# default = 26
 
 [documents]
 max_file_bytes = 104857600

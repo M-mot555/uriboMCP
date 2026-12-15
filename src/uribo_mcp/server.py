@@ -350,13 +350,36 @@ def build_server(settings: Settings | None = None):
 
     @server.tool(annotations=read_only)
     def get_source_health() -> dict[str, Any]:
-        """ソースごとの直近同期結果を返す。"""
+        """ソースごとの直近同期結果と鮮度を返す。
+
+        sources[] には既存の status / run_at / new_items / error_message に加えて
+        last_ok_at / age_hours / stale / stale_after_hours / enabled が入る。
+        鮮度は scrape_log の local な記録だけから求め、同期は走らせない。
+        """
         with database(settings.paths.db_path, readonly=True) as conn:
-            sources = webdata.get_source_health(conn)
+            sources = webdata.get_source_health(
+                conn,
+                freshness_hours=settings.sync.freshness_hours,
+                enabled_sources=settings.sync.enabled_sources,
+            )
+            active = conn.execute(
+                """SELECT id, scope, started_at FROM sync_jobs
+                   WHERE status IN ('queued','running')
+                   ORDER BY requested_at DESC LIMIT 1"""
+            ).fetchone()
         return {
             "as_of_utc": datetime.now(UTC).isoformat(),
             "sources": sources,
             "summary": webdata.health_summary(sources),
+            "refresh_active": (
+                {
+                    "job_id": active["id"],
+                    "scope": active["scope"],
+                    "started_at": active["started_at"],
+                }
+                if active
+                else None
+            ),
         }
 
     @server.tool(annotations=read_only)

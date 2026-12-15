@@ -8,6 +8,16 @@ CLI の `uribo-mcp refresh`、MCP の `start_refresh`、定期同期のどの経
 `queued` のジョブはワーカーがまだロックを取っていないだけの可能性があるため、
 `job_stale_hours` を過ぎるまで回収しません。
 
+`get_source_health` はソースごとの最新行（`status` `run_at` `new_items` `error_message`）に加えて、
+`last_ok_at`（`status='ok'` の最新 `run_at`。最新行が error でも直前の成功が入る）、
+`age_hours`（最終成功からの時間。1 回も成功していなければ `null`）、`stale`、`stale_after_hours`、
+`enabled` を返します。しきい値の既定は `beef`・`moodle` が 10 時間、その他は 26 時間で、
+`[sync.freshness_hours]` 表（キーはソース名か `default`）で上書きできます。有効なのに記録が
+0 件のソースも `stale=true` で並べ、無効にしたソースの古い行は `enabled=false` のまま
+`summary.stale` には数えません。`summary` は既存の `ok`・`error`・`total` に `stale` を足し、
+最上位の `refresh_active` に実行中の同期ジョブ（`{job_id, scope, started_at}`）か `null` を返します。
+鮮度はローカルの `scrape_log` と `sync_jobs` だけを読み、同期は開始しません。
+
 `get_deadlines` の `date_from` / `date_to` は、`+09:00` や `Z` などタイムゾーン付きの
 ISO 8601 も受け付け、JST に直してから比較します。DB 上で `available=0` になった項目
 （非公開・削除・履修取消）は `get_deadlines` `get_today` `get_unread` `get_course` に出しません。
