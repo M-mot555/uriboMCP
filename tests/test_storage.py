@@ -739,6 +739,28 @@ def test_archive_moves_the_files_but_read_document_still_reads_the_text(settings
     assert storage.storage_report(settings)["cache"] == {"bytes": 0, "files": 0}
 
 
+def test_archive_to_a_relative_folder_stores_an_absolute_path_that_survives_a_cd(settings, tmp_path, monkeypatch):
+    course = add_old_course(settings)
+    original = add_file(settings, course, 1, "slides.pdf", b"%PDF slides")
+    add_text(settings, 1, "extracted slide text")
+    here = tmp_path / "here"
+    elsewhere = tmp_path / "elsewhere"
+    here.mkdir()
+    elsewhere.mkdir()
+    monkeypatch.chdir(here)
+
+    payload, code = storage.archive(settings, before=BEFORE, to=Path("archive-2024"), apply=True, now=NOW)
+
+    assert code == 0 and payload["failed"] == [] and payload["moved"] == 1
+    stored = Path(local_path(settings, 1))
+    assert stored.is_absolute() and stored == (here / "archive-2024").resolve() / "files" / "1" / "slides.pdf"
+    monkeypatch.chdir(elsewhere)  # the server and the CLI may run from any working directory
+    assert stored.read_bytes() == b"%PDF slides" and read_text(settings, 1) == "extracted slide text"
+
+    restored, restore_code = storage.restore(settings, source=here / "archive-2024", apply=True)
+    assert restore_code == 0 and restored["moved"] == 1 and original.read_bytes() == b"%PDF slides"
+
+
 def test_archive_keeps_the_original_when_the_copy_does_not_match(settings, archive_dir, monkeypatch):
     course = add_old_course(settings)
     original = add_file(settings, course, 1, "slides.pdf", b"the real bytes")

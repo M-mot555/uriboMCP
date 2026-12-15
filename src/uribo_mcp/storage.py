@@ -977,7 +977,9 @@ def archive(
         if lock is None:
             return _refusal("archive", apply, _lock_refusal(settings), **where)
     try:
-        return _archive_locked(settings, cache_root, destination_dir, cutoff, cutoff_rank, apply, now)
+        # The resolved folder is what lands in attachments.local_path and the manifest: a relative path would
+        # be read against whatever directory the server or the next command happens to run in.
+        return _archive_locked(settings, cache_root, resolved_dir, where, cutoff, cutoff_rank, apply, now)
     finally:
         if lock is not None:
             lock.release()
@@ -987,13 +989,13 @@ def _archive_locked(
     settings: Settings,
     cache_root: Path,
     destination_dir: Path,
+    where: dict[str, Any],
     cutoff: str,
     cutoff_rank: int,
     apply: bool,
     now: datetime,
 ) -> tuple[dict[str, Any], int]:
     db_path = settings.paths.db_path
-    where = {"cutoff": cutoff, "dir": str(destination_dir)}
     manifest: dict[str, Any] | None = None
     if apply:
         try:
