@@ -430,6 +430,8 @@ def _requests_from_cookies(cookies: list[dict]) -> requests.Session:
 # ------------------------------------------------------------------ Uribo-net
 URIBO_HOST = "kym22-web.ofc.kobe-u.ac.jp"
 URIBO_TOP = f"https://{URIBO_HOST}/campusweb/"
+URIBO_FAVICON = f"https://{URIBO_HOST}/favicon.ico"
+_COOKIE_KEYS = frozenset({"name", "value", "path", "domain", "secure", "httpOnly", "sameSite"})
 URIBO_DO_PATH = "/campusweb/campussquare.do"
 # Read-only CampusSquare screens: notice board, class cancellations, portfolio.
 URIBO_FLOWS = frozenset({"KJW0001100-flow", "KHW0001100-flow", "JPW0001000-flow"})
@@ -567,6 +569,38 @@ def _clear_browser_cookies(driver) -> None:
         pass
 
 
+def _inject_uribo_vault(driver, vault: CookieVault) -> bool:
+    """Restore the saved Uribo-net cookies, one per name, host-only.
+
+    The favicon load that puts the browser on the host gets a fresh
+    load-balancer cookie (``BIGipServer…``) from the server.  Restoring the
+    saved cookies host-only replaces it, so the top page is sent to the
+    server that holds the saved session; restoring them with a ``domain``
+    (``_inject_vault``) left both cookies in the browser (seen on the live
+    site, KL).
+    """
+    from uribo_mcp.auth import unique_cookies
+
+    cookies = vault.load("uribo")
+    if not cookies:
+        return False
+    driver.get(URIBO_FAVICON)
+    for raw in unique_cookies(cookies, URIBO_HOST):
+        domain = str(raw.get("domain") or "")
+        if not URIBO_HOST.endswith(domain.lstrip(".")):
+            continue
+        cookie = {
+            key: value
+            for key, value in raw.items()
+            if key in _COOKIE_KEYS and not (key == "domain" and value == URIBO_HOST)
+        }
+        try:
+            driver.add_cookie(cookie)
+        except Exception:
+            continue
+    return True
+
+
 def _open_uribo_top(browser: _UriboBrowser, vault: CookieVault) -> None:
     """Reach the signed-in top page with at most one KNOSSOS login.
 
@@ -575,13 +609,26 @@ def _open_uribo_top(browser: _UriboBrowser, vault: CookieVault) -> None:
     cleared (otherwise ``_login_once`` sees the Uribo-net host and does
     nothing) and ``_login_once`` runs once.  Still failing after that is
     AuthenticationRequired.
+
+    Before the login, one favicon load without cookies gets exactly one
+    load-balancer cookie, so the login and every screen after it go to one
+    server.  Without it the page the login lands on loads its parts in
+    parallel, each part's answer sets a different load-balancer cookie, and
+    the browser ends up sent to a server that does not hold the new session:
+    CampusSquare then answers the next in-flow link (``週>>``) with its
+    sign-in error page, whose ``logout()`` ends the session for every later
+    screen (K12 (b); the parallel cookies were seen in KL r2).
     """
     driver = browser.driver
-    restored = _inject_vault(driver, vault, "uribo", f"https://{URIBO_HOST}")
+    restored = _inject_uribo_vault(driver, vault)
     if restored:
         browser.guarded_get(URIBO_TOP)
     if not restored or browser.auth_error():
+        reason = login_block_reason()
+        if reason:  # sign-in is paused: open nothing more (``_login_once`` would refuse too)
+            raise AuthenticationRequired(reason)
         _clear_browser_cookies(driver)
+        browser.guarded_get(URIBO_FAVICON)
         _login_once(driver, URIBO_TOP, URIBO_HOST)
         browser.guarded_get(URIBO_TOP)
         if browser.auth_error():
@@ -589,7 +636,9 @@ def _open_uribo_top(browser: _UriboBrowser, vault: CookieVault) -> None:
                 "Uribo-net still shows its sign-in error after one KNOSSOS login "
                 f"(stopped at {_url_label(driver.current_url)})"
             )
-    vault.save("uribo", driver.get_cookies())
+    from uribo_mcp.auth import unique_cookies
+
+    vault.save("uribo", unique_cookies(driver.get_cookies(), URIBO_HOST))
 
 
 def _read_keiji(browser: _UriboBrowser, pages: UriboPages) -> None:
