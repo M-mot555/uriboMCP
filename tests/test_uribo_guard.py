@@ -137,6 +137,38 @@ def genre_page(key: str, seqs: list[int]) -> str:
 </tr></thead><tbody>{rows}</tbody></table></body></html>"""
 
 
+def kyuko_page(monday: tuple[int, int, int], first_cell: str = "<td></td>") -> str:
+    """A class-cancellation week with one 1限 cell on Monday (see test_class_sessions)."""
+    from datetime import date, timedelta
+
+    start = date(*monday)
+    following = (start + timedelta(days=7)).strftime("%Y%m%d")
+    heads = "".join(
+        f'<th class="kyuko-date-jigen"{" colspan=2" if offset == 0 else ""}>'
+        f"{(start + timedelta(days=offset)).month}月{(start + timedelta(days=offset)).day}日</th>"
+        for offset in range(7)
+    )
+    link = (
+        f'<a href="campussquare.do?_flowExecutionKey={KEY}&_eventId_linkSearch=_eventId_linkSearch'
+        f'&shozokuCode=15&gakunen=&kyokanCode=&day={following}&dispData=all&dispType=koma">週&gt;&gt;</a>'
+    )
+    return (
+        f"<html><body>{HEADER}{link}<table class=\"kyuko-kyukohoko\"><tr><th></th>{heads}<th></th></tr>"
+        f'<tr><th class="kyuko-date-jigen">1限</th>{first_cell}{"<td></td>" * 7}<th>1限</th></tr>'
+        "</table></body></html>"
+    )
+
+
+# The cancellation that the sync tests below seed as kyuko/20261214/1/3X999.
+CANCELLED_CELL = '<td class="kyuko-kyuko"><table><tr><td>3X999<br>教室A<br>教員A<br><br>科目X</td></tr></table></td>'
+
+
+PORTFOLIO_PAGE = (
+    f'<html><body>{HEADER}<select name="gakkiKbnCd"><option selected>第4クォーター</option></select>'
+    '<table class="list_tbl"><thead><tr><th>科目</th><th>曜日・時限</th></tr></thead></table></body></html>'
+)
+
+
 class FakeSite:
     """What Uribo-net answers; ``signed_in`` flips when the fake login works."""
 
@@ -171,6 +203,12 @@ class FakeSite:
             return url, TOP_PAGE
         if url == KEIJI:
             return url, keiji_top(self.counts)
+        if url == f"{DO}?_flowId=KHW0001100-flow":
+            return url, kyuko_page((2026, 12, 14), CANCELLED_CELL)
+        if "_eventId_linkSearch" in url and "day=20261221" in url:
+            return url, kyuko_page((2026, 12, 21))
+        if url == f"{DO}?_flowId=JPW0001000-flow":
+            return url, PORTFOLIO_PAGE
         if "dispKeijiListGenre" in url:
             key = url.split("keijitype=")[1].split("&")[0] + "/" + url.split("genrecd=")[1]
             return url, self.genres.get(key, AUTH_ERROR)
@@ -286,9 +324,10 @@ def test_valid_cookies_need_no_login_and_requests_are_paced(harness) -> None:
     browser = make(FakeSite())
     pages = live.fetch_uribo_pages(settings)
     assert logins == []
-    # favicon (cookie injection), top, notice board, two genres.
-    assert len(browser.opened) == 5 and pages.requests == 4
-    assert sleeps == [settings.sync.request_interval_seconds] * 3
+    # favicon (cookie injection), top, two class-cancellation weeks, the
+    # portfolio, notice board, two genres.
+    assert len(browser.opened) == 8 and pages.requests == 7
+    assert sleeps == [settings.sync.request_interval_seconds] * 6
     assert all("_eventId=confirm" not in url for url in browser.opened)
 
 
@@ -298,9 +337,17 @@ def test_notice_board_sign_in_error_is_a_page_error(harness) -> None:
     browser = make(site)
     original = site.answer
     site.answer = lambda url: (url, AUTH_ERROR) if url == KEIJI else original(url)
-    with pytest.raises(UriboPageError):
-        live.fetch_uribo_pages(settings)
+    # The notice board fails on its own: no genre is opened, nothing of it is
+    # returned, and the sync reports the error (the other screens still read).
+    pages = live.fetch_uribo_pages(settings)
+    assert pages.keiji_top == "" and pages.keiji_genres == {}
+    assert any("UriboPageError" in failure for failure in pages.failures)
+    assert not any("dispKeijiListGenre" in url for url in browser.opened)
     assert logins == [] and browser.closed
+    from uribo_mcp.sync import _sync_uribo
+
+    with pytest.raises(UriboPageError, match="keiji"):
+        _sync_uribo(settings)
 
 
 def test_genre_pages_are_capped(harness) -> None:

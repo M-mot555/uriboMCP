@@ -228,9 +228,34 @@ CREATE TABLE IF NOT EXISTS schema_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+-- v2: Uribo-net class cancellations (one row per timetable cell) and the
+-- registered-course list of the class portfolio.
+CREATE TABLE IF NOT EXISTS class_sessions (
+    date TEXT NOT NULL,
+    period INTEGER NOT NULL,
+    course_code TEXT NOT NULL,
+    status TEXT NOT NULL,
+    room TEXT,
+    course_name TEXT,
+    instructors_json TEXT NOT NULL DEFAULT '[]',
+    fetched_at TEXT,
+    PRIMARY KEY(date, period, course_code)
+);
+
+CREATE TABLE IF NOT EXISTS registered_courses (
+    academic_year INTEGER NOT NULL,
+    shozoku_code TEXT NOT NULL,
+    course_code TEXT NOT NULL,
+    course_name TEXT,
+    schedule_text TEXT,
+    term_label TEXT,
+    last_seen_at TEXT,
+    PRIMARY KEY(academic_year, shozoku_code, course_code)
+);
 """
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 # Readers never wait on the WAL writer, so a short timeout only bounds abnormal cases.
 READ_BUSY_TIMEOUT_S = 5

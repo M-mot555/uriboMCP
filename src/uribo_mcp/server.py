@@ -84,6 +84,7 @@ def tool_get_today(settings: Settings, now: datetime | None = None) -> dict[str,
     now = now or datetime.now(JST)
     with database(settings.paths.db_path, readonly=True) as conn:
         timetable = webdata.get_timetable_today(conn, now)
+        class_changes = webdata.get_class_changes(conn, now.date(), now.date())
         actions = [_public_legacy(item) for item in webdata.get_actions(conn)]
     due_today = []
     for item in actions:
@@ -96,9 +97,16 @@ def tool_get_today(settings: Settings, now: datetime | None = None) -> dict[str,
         "date": now.date().isoformat(),
         "weekday": webdata.DOW_JP[now.weekday()],
         "timetable": timetable,
+        "class_changes": class_changes,
         "actions": actions,
         "due_today": due_today,
     }
+
+
+def tool_get_week(settings: Settings, now: datetime | None = None) -> dict[str, Any]:
+    now = now or datetime.now(JST)
+    with database(settings.paths.db_path, readonly=True) as conn:
+        return webdata.get_timetable_week(conn, now)
 
 
 def tool_get_deadlines(
@@ -229,7 +237,7 @@ def build_server(settings: Settings | None = None):
 
     @server.tool(annotations=read_only)
     def get_today() -> dict[str, Any]:
-        """今日の時間割、未完了の要対応項目、今日締切を返す。"""
+        """今日の時間割（休講・補講・教室変更を含む）、未完了の要対応項目、今日締切を返す。"""
         return tool_get_today(settings)
 
     @server.tool(annotations=read_only)
@@ -325,9 +333,8 @@ def build_server(settings: Settings | None = None):
 
     @server.tool(annotations=read_only)
     def get_week() -> dict[str, Any]:
-        """今週（月〜土）の時間割を返す。"""
-        with database(settings.paths.db_path, readonly=True) as conn:
-            return webdata.get_timetable_week(conn, datetime.now(JST))
+        """今週（月〜土）の時間割と、その週の休講・補講・教室変更を返す。"""
+        return tool_get_week(settings)
 
     @server.tool(annotations=read_only)
     def get_course(

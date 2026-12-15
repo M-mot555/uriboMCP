@@ -434,8 +434,16 @@ URIBO_DO_PATH = "/campusweb/campussquare.do"
 # Read-only CampusSquare screens: notice board, class cancellations, portfolio.
 URIBO_FLOWS = frozenset({"KJW0001100-flow", "KHW0001100-flow", "JPW0001000-flow"})
 KEIJI_FLOW = "KJW0001100-flow"
+KYUKO_FLOW = "KHW0001100-flow"
+PORTFOLIO_FLOW = "JPW0001000-flow"
 # Genre lists opened per sync (design §4.4).
 MAX_KEIJI_GENRE_PAGES = 6
+# Class-cancellation weeks (this week's flow and its "週>>") and portfolio pages.
+KYUKO_WEEKS = 2
+PORTFOLIO_PAGES = 1
+# driver.get calls on Uribo-net in one sync without a login: favicon, top and
+# the notice-board start screen, plus the pages above (design §4.4).
+MAX_URIBO_REQUESTS = 3 + MAX_KEIJI_GENRE_PAGES + KYUKO_WEEKS + PORTFOLIO_PAGES
 # Extra query keys allowed next to an event, besides _flowExecutionKey.
 _GENRE_LIST_KEYS = frozenset({"keijitype", "genrecd"})
 _LINK_SEARCH_KEYS = frozenset(
@@ -507,6 +515,13 @@ class UriboPages:
     keiji_genres: dict[str, str] = field(default_factory=dict)
     failures: list[str] = field(default_factory=list)
     requests: int = 0
+    # Class cancellations (this week, then next week) and the portfolio.  Each
+    # part fails on its own: its error goes to ``kyuko_failures`` /
+    # ``portfolio_failures`` and the other parts are still read and written.
+    kyuko_weeks: list[str] = field(default_factory=list)
+    kyuko_failures: list[str] = field(default_factory=list)
+    portfolio: str | None = None
+    portfolio_failures: list[str] = field(default_factory=list)
 
 
 class _UriboBrowser:
@@ -598,14 +613,56 @@ def _read_keiji(browser: _UriboBrowser, pages: UriboPages) -> None:
         pages.keiji_genres[genre.key] = driver.page_source
 
 
+def _read_kyuko(browser: _UriboBrowser, pages: UriboPages) -> None:
+    """This week's class-cancellation screen, then the week its "週>>" link opens.
+
+    The next week is reached only through the link on the page (never a
+    rebuilt URL).  A page that is the sign-in error page or has no usable
+    "週>>" link stops this part; the weeks already read are kept.
+    """
+    from uribo_mcp.legacy.uribo import kyuko_next_week_href
+
+    driver = browser.driver
+    browser.guarded_get(f"https://{URIBO_HOST}{URIBO_DO_PATH}?_flowId={KYUKO_FLOW}")
+    for week in range(KYUKO_WEEKS):
+        if browser.auth_error():
+            pages.kyuko_failures.append(f"kyuko week {week + 1}: sign-in error page")
+            return
+        html = driver.page_source
+        pages.kyuko_weeks.append(html)
+        if week + 1 < KYUKO_WEEKS:
+            browser.follow(kyuko_next_week_href(html))  # UriboPageError without 週>>
+
+
+def _read_portfolio(browser: _UriboBrowser, pages: UriboPages) -> None:
+    """The class-portfolio start screen (current term only; no detail page)."""
+    browser.guarded_get(f"https://{URIBO_HOST}{URIBO_DO_PATH}?_flowId={PORTFOLIO_FLOW}")
+    if browser.auth_error():
+        pages.portfolio_failures.append("portfolio: sign-in error page")
+        return
+    pages.portfolio = browser.driver.page_source
+
+
+def _read_part(read, browser: _UriboBrowser, pages: UriboPages, failures: list[str], label: str) -> None:
+    """Run one screen reader; its failure is recorded and the next part still runs."""
+    try:
+        read(browser, pages)
+    except Exception as exc:  # one screen failing must not stop the others (§4.5)
+        failures.append(f"{label}: {type(exc).__name__}: {exc}")
+
+
 def fetch_uribo_pages(
     settings: Settings, *, driver_factory=None, sleep=None
 ) -> UriboPages:
     """Read the Uribo-net screens in one browser session with one SSO attempt.
 
+    Order: top page, class cancellations (two weeks), portfolio, notice board.
     Raises AuthenticationRequired when the top page cannot be reached signed
-    in, and UriboPageError when the notice-board start screen is not the
-    expected page; in both cases nothing is returned to be written.
+    in; nothing is returned to be written then.  After that each screen fails
+    on its own (recorded in ``failures`` for the notice board,
+    ``kyuko_failures`` and ``portfolio_failures``), so one bad screen never
+    reads as "0 rows" and never stops the other screens from being written.
+    At most MAX_URIBO_REQUESTS pages are opened when no login runs.
     """
     import time
 
@@ -624,7 +681,9 @@ def fetch_uribo_pages(
     pages = UriboPages()
     try:
         _open_uribo_top(browser, vault)
-        _read_keiji(browser, pages)
+        _read_part(_read_kyuko, browser, pages, pages.kyuko_failures, "kyuko")
+        _read_part(_read_portfolio, browser, pages, pages.portfolio_failures, "portfolio")
+        _read_part(_read_keiji, browser, pages, pages.failures, "keiji")
         return pages
     finally:
         pages.requests = browser.requests

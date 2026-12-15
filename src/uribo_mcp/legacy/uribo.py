@@ -273,17 +273,300 @@ def collect_keiji(top_html: str, genre_pages: dict[str, str]) -> KeijiSnapshot:
     return snapshot
 
 
+# ------------------------------------------------- class cancellations (D9)
+KYUKO_PREFIX = "kyuko/"
+KYUKO_STATUSES = ("kaiko", "kyuko", "hoko", "kyoshitsu", "jishu")
+KYUKO_LABELS = {
+    "kaiko": "開講",
+    "kyuko": "休講",
+    "hoko": "補講",
+    "kyoshitsu": "教室変更",
+    "jishu": "実習",
+}
+_DATE_HEADER = re.compile(r"(\d{1,2})\s*月\s*(\d{1,2})\s*日")
+_PERIOD_HEADER = re.compile(r"(\d+)\s*限")
+
+
+@dataclass
+class KyukoWeek:
+    """One week of the class-cancellation screen (KHW0001100-flow).
+
+    ``monday`` is an ISO date; ``sessions`` holds every timetable cell with a
+    ``kyuko-*`` status (``kaiko`` included); ``next_href`` is the "週>>" link.
+    """
+
+    monday: str
+    next_href: str
+    sessions: list[dict] = field(default_factory=list)
+
+    @property
+    def dates(self) -> list[str]:
+        from datetime import date, timedelta
+
+        start = date.fromisoformat(self.monday)
+        return [(start + timedelta(days=offset)).isoformat() for offset in range(7)]
+
+
+def _next_week_link(soup) -> tuple[str, str]:
+    """``(href, day)`` of the "週>>" link; UriboPageError when it is missing."""
+    for link in soup.find_all("a", href=True):
+        if re.sub(r"\s+", "", link.get_text()) != "週>>":
+            continue
+        href = str(link["href"]).replace("&amp;", "&")
+        day = (_query(href).get("day") or [""])[0]
+        if re.fullmatch(r"\d{8}", day):
+            return href, day
+    raise UriboPageError("kyuko: the next-week link (週>>) was not found")
+
+
+def kyuko_next_week_href(html: str) -> str:
+    """The "週>>" href as given on the page (never rebuilt)."""
+    return _next_week_link(BeautifulSoup(html, "html.parser"))[0]
+
+
+def _cell_lines(td) -> list[str]:
+    """Text lines of a status cell, split at ``<br>`` (blank lines kept).
+
+    The text sits in a table nested inside the outer ``td``.
+    """
+    inner = td.find("td") or td
+    lines: list[str] = [""]
+    for node in inner.descendants:
+        name = getattr(node, "name", None)
+        if name == "br":
+            lines.append("")
+        elif name is None:
+            lines[-1] += str(node)
+    return [re.sub(r"[\s　]+", " ", line).strip() for line in lines]
+
+
+def _session_from_cell(td, status: str, day: str, period: int) -> dict | None:
+    lines = _cell_lines(td)
+    while lines and not lines[-1]:
+        lines.pop()
+    while lines and not lines[0]:
+        lines.pop(0)
+    if not lines:
+        return None
+    code = lines[0]
+    room = lines[1] if len(lines) > 1 else ""
+    rest = lines[2:]
+    if "" in rest:
+        blank = rest.index("")
+        instructors = [line for line in rest[:blank] if line]
+        course_name = " ".join(line for line in rest[blank + 1 :] if line)
+    else:
+        instructors = rest[:-1]
+        course_name = rest[-1] if rest else ""
+    return {
+        "date": day,
+        "period": period,
+        "course_code": code,
+        "status": status,
+        "room": room or None,
+        "course_name": course_name or None,
+        "instructors": instructors,
+    }
+
+
+def parse_kyuko_week(html: str) -> KyukoWeek:
+    """Read one week of the class-cancellation timetable.
+
+    Only ``table.kyuko-kyukohoko`` is read (the legend uses the same ``kyuko-*``
+    classes outside it).  The first row's date headers, with their colspans
+    expanded, map each column to a day: a day may span several columns (Monday
+    did, with ``colspan=2``), so a column number is never taken as a weekday.
+    The week's Monday is the "週>>" link's ``day`` minus 7 days, and every
+    header must show that week's dates.  A page without the table, without
+    seven date headers in its first row, or without the "週>>" link raises
+    UriboPageError; a week whose cells are all empty is a valid empty week.
+    """
+    from datetime import date, timedelta
+
+    soup = BeautifulSoup(html, "html.parser")
+    table = soup.select_one("table.kyuko-kyukohoko")
+    if table is None:
+        raise UriboPageError("kyuko: table.kyuko-kyukohoko not found")
+    _, day = _next_week_link(soup)
+    monday = date(int(day[:4]), int(day[4:6]), int(day[6:])) - timedelta(days=7)
+
+    rows = table.find_all("tr", recursive=False)
+    tbody = table.find("tbody")
+    if not rows and tbody is not None:
+        rows = tbody.find_all("tr", recursive=False)
+    if not rows:
+        raise UriboPageError("kyuko: the timetable has no rows")
+
+    def date_headers(row) -> list:
+        return [
+            th
+            for th in row.find_all("th", recursive=False)
+            if "kyuko-date-jigen" in (th.get("class") or []) and _DATE_HEADER.search(th.get_text())
+        ]
+
+    headers = date_headers(rows[0])
+    if len(headers) != 7:
+        raise UriboPageError(f"kyuko: {len(headers)} date headers in the first row, expected 7")
+    columns: list[str] = []
+    for offset, th in enumerate(headers):
+        expected = monday + timedelta(days=offset)
+        found = _DATE_HEADER.search(th.get_text())
+        month, dom = (int(found.group(1)), int(found.group(2))) if found else (0, 0)
+        if (month, dom) != (expected.month, expected.day):
+            raise UriboPageError(
+                f"kyuko: header {month}/{dom} does not match the week of {monday.isoformat()}"
+            )
+        try:
+            span = max(1, int(str(th.get("colspan") or "1")))
+        except ValueError:
+            span = 1
+        columns.extend([expected.isoformat()] * span)
+
+    sessions: list[dict] = []
+    for row in rows[1:]:
+        if date_headers(row):
+            continue  # the date header row repeated at the bottom
+        lead = row.find("th", recursive=False)
+        match = _PERIOD_HEADER.search(lead.get_text()) if lead is not None else None
+        if match is None:
+            continue
+        period = int(match.group(1))
+        cells = row.find_all("td", recursive=False)
+        if len(cells) != len(columns):
+            raise UriboPageError(
+                f"kyuko: period {period} has {len(cells)} cells, the header has {len(columns)}"
+            )
+        for column, td in enumerate(cells):
+            status = next(
+                (
+                    name.removeprefix("kyuko-")
+                    for name in (td.get("class") or [])
+                    if name.startswith("kyuko-")
+                ),
+                None,
+            )
+            if status is None:
+                continue
+            session = _session_from_cell(td, status, columns[column], period)
+            if session is not None:
+                sessions.append(session)
+    return KyukoWeek(monday=monday.isoformat(), next_href=_next_week_link(soup)[0], sessions=sessions)
+
+
+def class_change_title(session: dict) -> str:
+    """「【休講】科目X 12/14 1限」."""
+    label = KYUKO_LABELS.get(session["status"], session["status"])
+    month, dom = (int(x) for x in session["date"].split("-")[1:])
+    name = session.get("course_name") or session["course_code"]
+    return f"【{label}】{name} {month}/{dom} {session['period']}限"
+
+
+def class_change_item(session: dict, *, published_at: str | None) -> dict:
+    """The ``items`` row for a cell whose status is not ``kaiko``."""
+    compact = session["date"].replace("-", "")
+    status = session["status"]
+    return {
+        "source": "uribo",
+        "source_id": f"{KYUKO_PREFIX}{compact}/{session['period']}/{session['course_code']}",
+        "category": "class_change",
+        "title": class_change_title(session),
+        # A room change names the new room in the body (design H5c).
+        "body": session.get("room") if status == "kyoshitsu" else None,
+        "url": START_URL,
+        "course_name": session.get("course_name"),
+        "published_at": published_at,
+        "deadline": None,
+        "metadata": {
+            "status": status,
+            "room": session.get("room"),
+            "date": session["date"],
+            "period": session["period"],
+            "course_code": session["course_code"],
+        },
+    }
+
+
+# ------------------------------------------------ registered courses (D10)
+@dataclass
+class Portfolio:
+    term_label: str | None
+    courses: list[dict] = field(default_factory=list)
+
+
+def parse_portfolio(html: str) -> Portfolio:
+    """Registered courses on the class-portfolio start screen (JPW0001000-flow).
+
+    The key (nendo, jikanwariShozokuCd, jikanwariCd) comes from the query of
+    each ``detailRishu`` link; the link itself is never opened.  A page with
+    neither the term selector nor the course table raises UriboPageError; the
+    table with no rows is a valid empty term.
+    """
+    soup = BeautifulSoup(html, "html.parser")
+    select = soup.select_one("select[name=gakkiKbnCd]")
+    tables = [
+        table
+        for table in soup.select("table.list_tbl")
+        if {"科目", "曜日・時限"} <= set(_header_texts(table))
+    ]
+    if select is None and not tables:
+        raise UriboPageError("portfolio: neither the term selector nor the course table was found")
+    term_label = None
+    if select is not None:
+        option = select.find("option", selected=True)
+        term_label = _text(option) if option is not None else None
+    courses: list[dict] = []
+    seen: set[tuple] = set()
+    for table in tables:
+        headers = _header_texts(table)
+        for link in table.find_all("a", href=True):
+            query = _query(str(link["href"]))
+            if query.get("_eventId") != ["detailRishu"]:
+                continue
+            nendo = (query.get("nendo") or [""])[0]
+            shozoku = (query.get("jikanwariShozokuCd") or [""])[0]
+            code = (query.get("jikanwariCd") or [""])[0]
+            if not (nendo.isdigit() and shozoku and code):
+                continue
+            key = (int(nendo), shozoku, code)
+            if key in seen:
+                continue
+            seen.add(key)
+            row = link.find_parent("tr")
+            cells = row.find_all("td", recursive=False) if row else []
+            courses.append(
+                {
+                    "academic_year": key[0],
+                    "shozoku_code": shozoku,
+                    "course_code": code,
+                    "course_name": _text(link) or None,
+                    "schedule_text": _column(headers, cells, "曜日・時限") or None,
+                    "term_label": term_label,
+                }
+            )
+    return Portfolio(term_label=term_label, courses=courses)
+
+
 __all__ = [
     "HOST",
     "KEIJI_PREFIX",
+    "KYUKO_LABELS",
+    "KYUKO_PREFIX",
+    "KYUKO_STATUSES",
     "START_URL",
     "KeijiGenre",
     "KeijiSnapshot",
+    "KyukoWeek",
+    "Portfolio",
     "UriboPageError",
+    "class_change_item",
+    "class_change_title",
     "collect_keiji",
     "genres_to_open",
     "is_auth_error",
+    "kyuko_next_week_href",
     "parse_genre_list",
     "parse_keiji_genre_page",
     "parse_keiji_list",
+    "parse_kyuko_week",
+    "parse_portfolio",
 ]

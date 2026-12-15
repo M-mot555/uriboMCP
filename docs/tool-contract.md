@@ -29,6 +29,26 @@ ISO 8601 も受け付け、JST に直してから比較します。DB 上で `av
 対象は `keiji/` の行に限ります。件数が足りなければ同期結果は `complete: false`（status は ok）で何も非公開にしません。
 認証エラーのページ、ジャンル表の無いページ、途中のジャンルの失敗では既存の行を消さず、status は error です。
 
+うりぼーネットの休講補講は、今週と翌週（ページの「週>>」リンクで開く）の 2 画面を読み、
+表 `class_sessions`（date・period・course_code・status・room など）を週ごとに入れ替えます。
+status は `kaiko`（開講）・`kyuko`（休講）・`hoko`（補講）・`kyoshitsu`（教室変更）・`jishu`（実習）です。
+日付見出しが読めない、または「週>>」リンクが無いページの週には触らず、status は error です。
+`kaiko` 以外のセルは category `class_change`（ラベル「休講・補講」）の項目にもなり、
+source_id は `kyuko/{YYYYMMDD}/{時限}/{時間割コード}`、題名は「【休講】科目名 12/16 2限」の形、
+`metadata` は `status`・`room`・`date`・`period`・`course_code`、教室変更は `body` に新しい教室を入れます。
+`published_at` は最初に見つけた時刻のままで、重要度は時間割の科目なら `relevant` です。
+読み直した週で消えた休講（取消し）は `available=0` になります。
+授業ポートフォリオは今学期の履修科目一覧だけを読み、表 `registered_courses`
+（年度・時間割所属コード・時間割コード・科目名・曜日時限・学期）に追記・更新します（詳細画面は開きません）。
+1 回の同期でうりぼーネットに出す GET は、ログインが無ければ 12 件までです。
+
+`get_today` の `timetable[]` は、`room` が空なら同じ日・同じ時間割コードの `class_sessions` の教室で補い、
+`status`（その枠の状態。うりぼーネットに無ければ `null`）を持ちます。`class_changes[]` は当日の
+`kaiko` 以外のセルの一覧です（`date, weekday, period, start, course_code, course_name, status,
+status_label, room, instructors`）。`get_week` は `cells[].room` を同じように補い、`cells[].state` に
+`kaiko` 以外の状態名（`kyuko` など）を入れ、`class_changes[]` にその週（月〜日）の一覧を返します。
+時間割に無い枠の補講は `cells` には出ず、`class_changes` にだけ出ます。
+
 一覧の `fields` は後方互換のため `"full"` が既定です。必要な基本項目だけに
 絞る場合は `fields="summary"` を明示してください。検索の `include_text` も
 既定は `true`（全文）です。`include_text=false` を指定すると、文書結果は

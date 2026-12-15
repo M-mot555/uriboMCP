@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -469,28 +469,165 @@ def _sync_uribo(settings: Settings) -> dict[str, Any]:
     from uribo_mcp.live import fetch_uribo_pages
 
     pages = fetch_uribo_pages(settings)
-    snapshot = collect_keiji(pages.keiji_top, pages.keiji_genres)
-    failures = [*pages.failures, *snapshot.failures]
-    complete = snapshot.complete and not failures
+    errors: list[str] = []
+    result: dict[str, Any]
+    if pages.keiji_top:
+        snapshot = collect_keiji(pages.keiji_top, pages.keiji_genres)
+        failures = [*pages.failures, *snapshot.failures]
+        complete = snapshot.complete and not failures
+        with database(settings.paths.db_path) as conn:
+            repository = Repository(conn)
+            result = ingest_items(repository, snapshot.items)
+            result["unavailable"] = (
+                repository.mark_items_missing(
+                    source="uribo",
+                    seen_source_ids=result["seen_source_ids"],
+                    source_id_prefixes=(KEIJI_PREFIX,),
+                )
+                if complete
+                else 0
+            )
+            result.pop("seen_source_ids", None)
+        result["complete"] = complete
+        if snapshot.shortfalls:
+            result["shortfalls"] = snapshot.shortfalls
+    else:  # the notice-board start screen failed: no notice row is touched
+        failures = list(pages.failures) or ["keiji: the notice-board start screen was not read"]
+        result = {"created": 0, "updated": 0, "unchanged": 0, "unavailable": 0, "complete": False}
+    errors.extend(failures)
+    result["class_sessions"] = _store_class_sessions(settings, pages, errors)
+    result["registered_courses"] = _store_registered_courses(settings, pages, errors)
+    if errors:
+        raise UriboPageError("; ".join(errors))
+    return result
+
+
+def _now_jst_text() -> str:
+    """Local (JST) time as stored in ``published_at`` of Uribo-net rows."""
+    jst = timezone(timedelta(hours=9))
+    return datetime.now(jst).replace(tzinfo=None, microsecond=0).isoformat()
+
+
+def _store_class_sessions(settings: Settings, pages, errors: list[str]) -> dict[str, Any]:
+    """Replace ``class_sessions`` week by week and mirror changes into ``items``.
+
+    Only weeks whose page parsed are touched (design H5b): their date range is
+    deleted and re-inserted in one transaction, cells that are not ``kaiko``
+    are upserted as ``class_change`` items (keeping the first ``published_at``),
+    and ``kyuko/{YYYYMMDD}/`` rows of those dates that were not seen again
+    (a cancellation that was withdrawn) become unavailable.
+    """
+    from uribo_mcp.legacy.uribo import (
+        KYUKO_PREFIX,
+        UriboPageError,
+        class_change_item,
+        parse_kyuko_week,
+    )
+
+    errors.extend(pages.kyuko_failures)
+    weeks = []
+    for index, html in enumerate(pages.kyuko_weeks):
+        try:
+            weeks.append(parse_kyuko_week(html))
+        except UriboPageError as exc:
+            errors.append(f"kyuko week {index + 1}: {exc}")
+    summary = {"weeks": [], "sessions": 0, "created": 0, "updated": 0, "unchanged": 0, "unavailable": 0}
+    if not weeks:
+        return summary
+    fetched_at = utc_now()
     with database(settings.paths.db_path) as conn:
         repository = Repository(conn)
-        result = ingest_items(repository, snapshot.items)
-        result["unavailable"] = (
-            repository.mark_items_missing(
+        for week in weeks:
+            dates = week.dates
+            with conn:  # DELETE then INSERT of this week in one transaction
+                conn.execute(
+                    "DELETE FROM class_sessions WHERE date BETWEEN ? AND ?", (dates[0], dates[-1])
+                )
+                conn.executemany(
+                    """INSERT OR REPLACE INTO class_sessions(date, period, course_code, status,
+                           room, course_name, instructors_json, fetched_at)
+                       VALUES (?,?,?,?,?,?,?,?)""",
+                    [
+                        (
+                            s["date"],
+                            s["period"],
+                            s["course_code"],
+                            s["status"],
+                            s["room"],
+                            s["course_name"],
+                            canonical_json(s["instructors"]),
+                            fetched_at,
+                        )
+                        for s in week.sessions
+                    ],
+                )
+            items = []
+            for session in week.sessions:
+                if session["status"] == "kaiko":
+                    continue
+                item = class_change_item(session, published_at=None)
+                existing = conn.execute(
+                    "SELECT published_at FROM items WHERE source='uribo' AND source_id=?",
+                    (item["source_id"],),
+                ).fetchone()
+                item["published_at"] = (
+                    existing["published_at"] if existing and existing["published_at"] else _now_jst_text()
+                )
+                items.append(item)
+            counts = ingest_items(repository, items)
+            unavailable = repository.mark_items_missing(
                 source="uribo",
-                seen_source_ids=result["seen_source_ids"],
-                source_id_prefixes=(KEIJI_PREFIX,),
+                seen_source_ids=counts["seen_source_ids"],
+                source_id_prefixes=tuple(
+                    f"{KYUKO_PREFIX}{day.replace('-', '')}/" for day in dates
+                ),
             )
-            if complete
-            else 0
-        )
-        result.pop("seen_source_ids", None)
-    result["complete"] = complete
-    if snapshot.shortfalls:
-        result["shortfalls"] = snapshot.shortfalls
-    if failures:
-        raise UriboPageError("; ".join(failures))
-    return result
+            summary["weeks"].append(week.monday)
+            summary["sessions"] += len(week.sessions)
+            for key in ("created", "updated", "unchanged"):
+                summary[key] += counts[key]
+            summary["unavailable"] += unavailable
+    return summary
+
+
+def _store_registered_courses(settings: Settings, pages, errors: list[str]) -> dict[str, Any]:
+    """Upsert the portfolio's registered courses; rows are never deleted here."""
+    from uribo_mcp.legacy.uribo import UriboPageError, parse_portfolio
+
+    errors.extend(pages.portfolio_failures)
+    if pages.portfolio is None:
+        return {"seen": 0}
+    try:
+        portfolio = parse_portfolio(pages.portfolio)
+    except UriboPageError as exc:
+        errors.append(str(exc))
+        return {"seen": 0}
+    now = utc_now()
+    with database(settings.paths.db_path) as conn:
+        with conn:
+            conn.executemany(
+                """INSERT INTO registered_courses(academic_year, shozoku_code, course_code,
+                       course_name, schedule_text, term_label, last_seen_at)
+                   VALUES (?,?,?,?,?,?,?)
+                   ON CONFLICT(academic_year, shozoku_code, course_code) DO UPDATE SET
+                       course_name=excluded.course_name,
+                       schedule_text=excluded.schedule_text,
+                       term_label=excluded.term_label,
+                       last_seen_at=excluded.last_seen_at""",
+                [
+                    (
+                        c["academic_year"],
+                        c["shozoku_code"],
+                        c["course_code"],
+                        c["course_name"],
+                        c["schedule_text"],
+                        c["term_label"],
+                        now,
+                    )
+                    for c in portfolio.courses
+                ],
+            )
+    return {"seen": len(portfolio.courses), "term_label": portfolio.term_label}
 
 
 def _sync_mail(settings: Settings) -> dict[str, Any]:

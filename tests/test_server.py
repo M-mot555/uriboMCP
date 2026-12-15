@@ -81,6 +81,39 @@ def test_legacy_tool_logic_uses_unified_database(tmp_path: Path) -> None:
     assert "timetable" in today and "actions" in today
 
 
+def test_get_today_and_get_week_add_class_changes(tmp_path: Path) -> None:
+    from datetime import datetime
+
+    from uribo_mcp.server import JST, tool_get_week
+
+    settings = load_settings(root=tmp_path)
+    with database(settings.paths.db_path) as connection:
+        connection.execute(
+            """INSERT INTO timetable(day_of_week,period,course_name,room,idnumber)
+               VALUES (3,2,'科目X',NULL,'20263X9992001')"""
+        )
+        connection.executemany(
+            """INSERT INTO class_sessions(date,period,course_code,status,room,course_name)
+               VALUES (?,?,?,?,?,?)""",
+            [
+                ("2026-12-16", 2, "3X999", "kyoshitsu", "教室A", "科目X"),
+                ("2026-12-17", 1, "3X101", "kaiko", "教室B", "科目A"),
+            ],
+        )
+        connection.commit()
+    now = datetime(2026, 12, 16, 9, 0, tzinfo=JST)
+    today = tool_get_today(settings, now=now)
+    assert today["timetable"][0]["room"] == "教室A"
+    assert today["timetable"][0]["status"] == "kyoshitsu"
+    assert [c["status_label"] for c in today["class_changes"]] == ["教室変更"]
+    week = tool_get_week(settings, now=now)
+    assert week["grid"][1]["cells"][2]["state"] == "kyoshitsu"
+    assert [c["course_code"] for c in week["class_changes"]] == ["3X999"]  # kaiko is not a change
+    # A week without Uribo-net data keeps the old shape with an empty list.
+    empty = tool_get_week(settings, now=datetime(2027, 1, 13, 9, 0, tzinfo=JST))
+    assert empty["class_changes"] == [] and empty["grid"][1]["cells"][2]["state"] == ""
+
+
 READ_ONLY_CALLS: dict[str, dict[str, object]] = {
     "get_today": {},
     "get_deadlines": {"days_ahead": 30},
