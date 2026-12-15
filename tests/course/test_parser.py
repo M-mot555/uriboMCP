@@ -354,6 +354,17 @@ def test_exam_answer_status_reads_only_the_state_cell():
     assert rows["test/C1/6"]["submission_status"] is None
 
 
+def test_exam_rows_take_the_start_and_the_end_of_the_period_from_the_period_cell():
+    """Pins today's reading of a test row (design D3 left it unchanged): start and end of 受験可能期間."""
+    page = parse_course_page(EXAM_SURVEY_ROWS_HTML, idnumber="C1")
+    rows = {item["stable_id"]: item for item in page["contents"]}
+    answered, open_test = rows["test/C1/5"], rows["test/C1/6"]
+    assert answered["available_from"] == "2026-11-05T13:20" and answered["deadline"] == "2026-11-05T14:50"
+    assert open_test["available_from"] == "2026-11-12T13:20" and open_test["deadline"] == "2026-11-12T14:50"
+    # The end of the period is the deadline; available_until is left empty for a test row.
+    assert answered["available_until"] is None and open_test["available_until"] is None
+
+
 def test_survey_control_menu_decides_the_answer_status():
     page = parse_course_page(EXAM_SURVEY_ROWS_HTML, idnumber="C1")
     rows = {item["stable_id"]: item for item in page["contents"]}
