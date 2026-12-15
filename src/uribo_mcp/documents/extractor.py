@@ -123,6 +123,18 @@ def _read_pptx(path: Path, max_pages: int) -> list[DocumentPage]:
         return [DocumentPage(index + 1, _xml_text(archive.read(name))) for index, name in enumerate(names[:max_pages])]
 
 
+def _entry_text(node) -> str:
+    """Join the text of one ``<si>``/``<is>`` entry.
+
+    Direct ``<t>`` children and ``<r><t>`` runs are cell text; phonetic guides
+    (``<rPh>``) are not part of the cell value and are skipped.
+    """
+    parts = [text.text or "" for text in node.findall("{*}t")]
+    for run in node.findall("{*}r"):
+        parts.extend(text.text or "" for text in run.findall("{*}t"))
+    return "".join(parts)
+
+
 def _shared_strings(data: bytes) -> list[str]:
     """Return one string per ``<si>`` so cell indexes keep pointing at the right entry.
 
@@ -134,13 +146,24 @@ def _shared_strings(data: bytes) -> list[str]:
         root = ElementTree.fromstring(data)
     except ElementTree.ParseError:
         return []
-    strings: list[str] = []
-    for item in root.findall("{*}si"):
-        parts = [node.text or "" for node in item.findall("{*}t")]
-        for run in item.findall("{*}r"):
-            parts.extend(node.text or "" for node in run.findall("{*}t"))
-        strings.append("".join(parts))
-    return strings
+    return [_entry_text(item) for item in root.findall("{*}si")]
+
+
+def _cell_text(cell, shared: list[str]) -> str:
+    """Return one cell's text.
+
+    ``t="s"`` points into sharedStrings, ``t="inlineStr"`` carries the string
+    in the cell itself (``<is><t>…</t></is>``, what openpyxl writes) and every
+    other cell keeps its value in ``<v>``.
+    """
+    kind = cell.get("t")
+    if kind == "inlineStr":
+        entry = cell.find("{*}is")
+        return _entry_text(entry) if entry is not None else ""
+    value = cell.findtext("{*}v", default="")
+    if kind == "s" and value.isdigit() and int(value) < len(shared):
+        return shared[int(value)]
+    return value
 
 
 def _read_xlsx(path: Path, max_pages: int) -> list[DocumentPage]:
@@ -157,12 +180,7 @@ def _read_xlsx(path: Path, max_pages: int) -> list[DocumentPage]:
             root = ElementTree.fromstring(archive.read(name))
             rows = []
             for row in root.findall("{*}sheetData/{*}row"):
-                values = []
-                for cell in row.findall("{*}c"):
-                    value = cell.findtext("{*}v", default="")
-                    if cell.get("t") == "s" and value.isdigit() and int(value) < len(shared):
-                        value = shared[int(value)]
-                    values.append(value)
+                values = [_cell_text(cell, shared) for cell in row.findall("{*}c")]
                 if values:
                     rows.append("\t".join(values))
             pages.append(DocumentPage(index + 1, "\n".join(rows)))

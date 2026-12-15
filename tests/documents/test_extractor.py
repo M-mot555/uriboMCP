@@ -96,6 +96,24 @@ def test_xlsx_shared_strings_handle_rich_text_empty_and_phonetic_entries(tmp_pat
     assert extract_document(xlsx).pages[0].text == "前 半 後半\t\t漢字\t最後"
 
 
+def test_xlsx_inline_string_cells_are_read(tmp_path):
+    """Wave1 review: ``t="inlineStr"`` keeps its text in <is><t>…</t></is>."""
+    xlsx = _write_xlsx(
+        tmp_path / "inline.xlsx",
+        "<sst xmlns='http://schemas.openxmlformats.org/spreadsheetml/2006/main'><si><t>共有</t></si></sst>",
+        "<worksheet xmlns='http://schemas.openxmlformats.org/spreadsheetml/2006/main'><sheetData>"
+        "<row><c t='inlineStr'><is><t>神戸 大学</t></is></c>"
+        "<c t='inlineStr'><is><t>計算論レポート</t></is></c></row>"
+        "<row><c t='inlineStr'><is><r><t>前 半</t></r><r><t xml:space='preserve'> 後半</t></r></is></c>"
+        "<c t='inlineStr'><is><t>漢字</t><rPh sb='0' eb='2'><t>カンジ</t></rPh></is></c></row>"
+        "<row><c t='s'><v>0</v></c><c><v>90</v></c></row>"
+        "</sheetData></worksheet>",
+    )
+    assert extract_document(xlsx).pages[0].text == (
+        "神戸 大学\t計算論レポート\n前 半 後半\t漢字\n共有\t90"
+    )
+
+
 def test_program_source_is_read_as_text(tmp_path):
     """Regression for #17: source files used to be 'unsupported'."""
     source = tmp_path / "field.py"
