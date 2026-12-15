@@ -52,11 +52,11 @@ def test_object_inserts_other_than_formulas_are_dropped():
 
 def test_unreadable_payloads_return_none():
     assert quill_text("", "reportContents") is None
-    assert quill_text("_QuillUtil.reportContents.setJsonData(", "reportContents") is None
+    assert quill_text(in_script("_QuillUtil.reportContents.setJsonData("), "reportContents") is None
     broken = r"""_QuillUtil.reportContents.setJsonData("not json");"""
-    assert quill_text(broken, "reportContents") is None
+    assert quill_text(in_script(broken), "reportContents") is None
     not_ops = r"""_QuillUtil.reportContents.setJsonData("{\"ops\":\"text\"}");"""
-    assert quill_text(not_ops, "reportContents") is None
+    assert quill_text(in_script(not_ops), "reportContents") is None
 
 
 def test_a_backslash_quote_inside_the_js_string_does_not_hide_the_text():
