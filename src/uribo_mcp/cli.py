@@ -240,14 +240,25 @@ def run_setup(args) -> int:
 
 def run_update_command(args) -> int:
     """Print the JSON result of `update`; the exit code is the result's (0/1/2/3)."""
-    from uribo_mcp.update import run_update
+    from uribo_mcp.update import Environment, find_install_root, run_update
+
+    # Without --root the settings must come from the install `update` found, not from the working directory:
+    # that is where the running sync holds sync.lock (and where config.local.toml is).
+    explicit_root = args.root.resolve() if args.root else None
+    install_root = explicit_root or find_install_root(Environment().start)
+    # `doctor` runs inside the install, so a relative --config is made absolute here (against --root, or the
+    # working directory, as every other command reads it).
+    config = None
+    if args.config:
+        config = Path(args.config).expanduser()
+        config = (config if config.is_absolute() else (explicit_root or Path.cwd()) / config).resolve()
 
     def lock_path() -> Path:
-        return _settings(args).paths.lock_path
+        return load_settings(config, root=install_root).paths.lock_path
 
     passthrough: list[str] = []
-    if args.config:
-        passthrough += ["--config", str(args.config)]
+    if config is not None:
+        passthrough += ["--config", str(config)]
     if args.root:
         passthrough += ["--root", str(args.root)]
     result = run_update(check=args.check, lock_path=lock_path, doctor_args=passthrough)
