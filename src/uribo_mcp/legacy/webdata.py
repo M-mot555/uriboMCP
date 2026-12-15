@@ -52,7 +52,7 @@ def get_actions(conn) -> list[dict]:
 
 
 def get_feed(conn, now: datetime | None = None, *, limit: int = 100) -> list[dict]:
-    rows = conn.execute("SELECT * FROM items ORDER BY COALESCE(published_at,created_at) DESC LIMIT ?", (limit,)).fetchall()
+    rows = conn.execute("SELECT * FROM items WHERE available=1 ORDER BY COALESCE(published_at,created_at) DESC LIMIT ?", (limit,)).fetchall()
     return [map_item(row) for row in rows]
 
 
@@ -75,7 +75,7 @@ def get_inbox(conn, now: datetime | None = None) -> list[dict]:
 
 
 def count_unread(conn, now: datetime | None = None) -> int:
-    return conn.execute("SELECT COUNT(*) FROM items WHERE is_read=0").fetchone()[0]
+    return conn.execute("SELECT COUNT(*) FROM items WHERE available=1 AND is_read=0").fetchone()[0]
 
 
 def get_item(conn, item_id: int) -> dict[str, Any] | None:
@@ -125,7 +125,7 @@ def set_preference(conn, key: str, value: str) -> None:
 
 
 def get_calendar_items(conn) -> list[dict]:
-    rows = conn.execute("SELECT * FROM items WHERE deadline IS NOT NULL OR category='event'").fetchall(); return [map_item(row) for row in rows]
+    rows = conn.execute("SELECT * FROM items WHERE available=1 AND (deadline IS NOT NULL OR category='event')").fetchall(); return [map_item(row) for row in rows]
 
 
 def _normalize_course(name: str | None) -> str:
