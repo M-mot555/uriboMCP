@@ -561,10 +561,8 @@ def build_server(settings: Settings | None = None):
         scope: str = "all", course_ids: list[str] | None = None
     ) -> dict[str, Any]:
         """同期をバックグラウンド開始してjob IDを返す。テスト等の操作は行わない。"""
-        from uribo_mcp.sync import recover_stale_jobs
         from uribo_mcp.sync import start_refresh as start
 
-        recover_stale_jobs(settings)
         return start(settings, scope=scope, course_ids=course_ids)
 
     @server.tool(annotations=read_only)

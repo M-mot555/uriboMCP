@@ -121,6 +121,10 @@ def start_refresh(
             f"Unknown refresh scope {scope!r}; choose one of {sorted(allowed_scopes)}"
         )
     parameters = {"course_ids": sorted(set(course_ids or []))}
+    # Every entry point (CLI, MCP tool, scheduler) goes through here, so jobs
+    # left behind by a dead worker are cleared before the active check.
+    recover_stale_jobs(settings)
+    reclaim_orphaned_jobs(settings)
     with database(settings.paths.db_path) as conn:
         active = conn.execute(
             """SELECT * FROM sync_jobs
@@ -282,6 +286,32 @@ def recover_stale_jobs(settings: Settings) -> int:
         )
         conn.commit()
         return cursor.rowcount
+
+
+def reclaim_orphaned_jobs(settings: Settings) -> int:
+    """Fail 'running' jobs whose worker no longer holds the sync lock.
+
+    A worker takes the lock before it marks its job 'running' and keeps it
+    until the job is finished, so a free lock means the worker died (crash,
+    sleep, forced exit) and waiting for ``job_stale_hours`` would only delay
+    the next refresh.  'queued' jobs are left alone: their worker may simply
+    not have acquired the lock yet.
+    """
+    lock = FileLock(str(settings.paths.lock_path))
+    try:
+        with lock.acquire(timeout=0):
+            with database(settings.paths.db_path) as conn:
+                cursor = conn.execute(
+                    """UPDATE sync_jobs
+                       SET status='failed', finished_at=?,
+                           error_message='worker exited without finishing'
+                       WHERE status='running'""",
+                    (utc_now(),),
+                )
+                conn.commit()
+                return cursor.rowcount
+    except Timeout:
+        return 0
 
 
 def synchronize(
@@ -925,6 +955,7 @@ def worker_main(
 
 __all__ = [
     "get_refresh_status",
+    "reclaim_orphaned_jobs",
     "recover_stale_jobs",
     "run_job",
     "start_refresh",

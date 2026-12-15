@@ -1,6 +1,11 @@
-from datetime import UTC, datetime
+import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pytest
+from filelock import FileLock
+
+from uribo_mcp.cli import main
 from uribo_mcp.config import load_settings
 from uribo_mcp.db import database
 from uribo_mcp.sync import (
@@ -76,3 +81,104 @@ def test_recover_stale_jobs_uses_sqlite_timestamp_format(
             ).fetchall()
         }
     assert rows == {"fresh": "running", "stale": "failed"}
+
+
+# --- issue #20: abnormally terminated jobs must not block new refreshes ---
+
+
+def _insert_job(settings, job_id: str, status: str, requested_at: str) -> None:
+    with database(settings.paths.db_path) as connection:
+        connection.execute(
+            """INSERT INTO sync_jobs
+               (id,scope,parameters_json,status,current_step,requested_at)
+               VALUES (?,'all','{}',?,'syncing',?)""",
+            (job_id, status, requested_at),
+        )
+        connection.commit()
+
+
+def _job_status(settings, job_id: str) -> str:
+    with database(settings.paths.db_path) as connection:
+        return connection.execute(
+            "SELECT status FROM sync_jobs WHERE id=?", (job_id,)
+        ).fetchone()[0]
+
+
+def _stale_timestamp(settings) -> str:
+    hours = settings.sync.job_stale_hours + 1
+    moment = datetime.now(UTC) - timedelta(hours=hours)
+    return moment.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _recent_timestamp() -> str:
+    return (datetime.now(UTC) - timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+@pytest.mark.parametrize("status", ["queued", "running"])
+def test_start_refresh_recovers_stale_job_before_the_active_check(
+    tmp_path: Path, monkeypatch, status: str
+) -> None:
+    settings = load_settings(root=tmp_path)
+    monkeypatch.setattr(
+        "uribo_mcp.sync.subprocess.Popen", lambda *args, **kwargs: FakeProcess()
+    )
+    _insert_job(settings, "dead", status, _stale_timestamp(settings))
+    result = start_refresh(settings, scope="courses")
+    assert result["started"] is True, result
+    assert _job_status(settings, "dead") == "failed"
+
+
+def test_cli_refresh_recovers_stale_job(tmp_path: Path, monkeypatch, capsys) -> None:
+    settings = load_settings(root=tmp_path)
+    monkeypatch.setattr(
+        "uribo_mcp.sync.subprocess.Popen", lambda *args, **kwargs: FakeProcess()
+    )
+    _insert_job(settings, "dead", "running", _stale_timestamp(settings))
+    code = main(["--root", str(tmp_path), "refresh", "--scope", "courses"])
+    output = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert output["started"] is True, output
+    assert output.get("reason") != "refresh_already_active"
+    assert _job_status(settings, "dead") == "failed"
+
+
+def test_start_refresh_reclaims_running_job_whose_worker_is_gone(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A recent 'running' job with no lock holder is a crashed worker."""
+    settings = load_settings(root=tmp_path)
+    monkeypatch.setattr(
+        "uribo_mcp.sync.subprocess.Popen", lambda *args, **kwargs: FakeProcess()
+    )
+    _insert_job(settings, "crashed", "running", _recent_timestamp())
+    result = start_refresh(settings, scope="courses")
+    assert result["started"] is True, result
+    assert _job_status(settings, "crashed") == "failed"
+
+
+def test_start_refresh_keeps_running_job_while_its_worker_holds_the_lock(
+    tmp_path: Path, monkeypatch
+) -> None:
+    settings = load_settings(root=tmp_path)
+    monkeypatch.setattr(
+        "uribo_mcp.sync.subprocess.Popen", lambda *args, **kwargs: FakeProcess()
+    )
+    _insert_job(settings, "alive", "running", _recent_timestamp())
+    with FileLock(str(settings.paths.lock_path)):
+        result = start_refresh(settings, scope="courses")
+    assert result["started"] is False
+    assert result["reason"] == "refresh_already_active"
+    assert _job_status(settings, "alive") == "running"
+
+
+def test_start_refresh_keeps_recent_queued_job(tmp_path: Path, monkeypatch) -> None:
+    """A queued job's worker may not have taken the lock yet."""
+    settings = load_settings(root=tmp_path)
+    monkeypatch.setattr(
+        "uribo_mcp.sync.subprocess.Popen", lambda *args, **kwargs: FakeProcess()
+    )
+    _insert_job(settings, "waiting", "queued", _recent_timestamp())
+    result = start_refresh(settings, scope="courses")
+    assert result["started"] is False
+    assert result["reason"] == "refresh_already_active"
+    assert _job_status(settings, "waiting") == "queued"

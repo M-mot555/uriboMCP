@@ -1,6 +1,12 @@
 # 検索と応答サイズの仕様
 
 長い同期は `start_refresh` がすぐに job ID を返します。完了は `get_refresh_status` で確認します。
+CLI の `uribo-mcp refresh`、MCP の `start_refresh`、定期同期のどの経路でも、開始前に
+異常終了したジョブを回収します。`job_stale_hours`（既定 6 時間）を過ぎた `queued` /
+`running` のジョブは `failed` になり、それより新しくても、`running` のまま同期ロックを
+誰も持っていないジョブ（ワーカーが落ちている）は `failed` に回収します。
+`queued` のジョブはワーカーがまだロックを取っていないだけの可能性があるため、
+`job_stale_hours` を過ぎるまで回収しません。
 
 `get_deadlines` の `date_from` / `date_to` は、`+09:00` や `Z` などタイムゾーン付きの
 ISO 8601 も受け付け、JST に直してから比較します。DB 上で `available=0` になった項目
