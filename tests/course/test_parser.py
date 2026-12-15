@@ -231,3 +231,122 @@ def test_download_link_keeps_its_name_when_the_row_also_names_an_object():
     assert [(a["name"], a["url"]) for a in attachments] == [
         ("slides.pdf", "https://beefplus.center.kobe-u.ac.jp/lms/dl?x=1")
     ]
+
+
+# Synthetic BEEF+ pages for B-26 / F-7: every value is made up.
+REPORT_DETAIL_HTML = r"""
+<html><head><script>
+$(document).ready(function() {
+  _QuillUtil = {
+    reportContents: (function () { return new QuillUtil('bodyEditor', true)})(),
+    reportSubmissionText: (function () { return new QuillUtil('submissionText', false, Number('10000'), 'submissionTextCount')})(),
+  }
+  _QuillUtil.reportContents.setJsonData("{\"ops\":[{\"insert\":\"\u8AAC\u660E\u6587\u306E\u672C\u4F53\\n\"},{\"attributes\":{\"list\":\"bullet\"},\"insert\":\"\\n\"},{\"insert\":{\"formula\":\"x^2\"}},{\"insert\":\"2 \u884C\u76EE\\n\"}]}", 'reference');
+});
+</script></head><body>
+<div id="pageContents"><div id="report_view">
+  <div class="contents-detail contents-display-flex">
+    <div class="contents-header-txt"><span class="bold-txt">タイトル</span></div>
+    <div class="contents-input-area"><span>課題A</span></div></div>
+  <div class="contents-detail contents-display-flex">
+    <div class="contents-header-txt"><span class="bold-txt">内容</span></div>
+    <div class="contents-input-area"><div id="bodyEditor"></div></div></div>
+  <div class="contents-detail contents-display-flex">
+    <div class="contents-header-txt"><span class="bold-txt">提出期間</span></div>
+    <div class="contents-input-area"><span>2026/11/17 11:40 ～ 2026/11/24 10:40</span></div></div>
+  <div class="contents-detail contents-display-flex">
+    <div class="contents-header-txt"><span class="bold-txt">提出状況</span></div>
+    <div class="contents-input-area"><span>期限内提出</span></div></div>
+</div></div></body></html>
+"""
+
+SUBMISSION_TEXT_ONLY_HTML = r"""
+<html><head><script>
+$(document).ready(function() {
+  _QuillUtil = {
+    reportSubmissionText: (function () { return new QuillUtil('submissionText', false, Number('10000'), 'submissionTextCount')})(),
+  }
+  _QuillUtil.reportSubmissionText.setJsonData("{\"ops\":[{\"insert\":\"\u63D0\u51FA\u3057\u305F\u7B54\u6848\"}]}", 'reference');
+});
+</script></head><body>
+<div id="pageContents"><div id="report_view">
+  <div class="contents-detail contents-display-flex">
+    <div class="contents-header-txt"><span class="bold-txt">内容</span></div>
+    <div class="contents-input-area"><div id="bodyEditor"></div></div></div>
+  <div class="contents-detail contents-display-flex">
+    <div class="contents-header-txt"><span class="bold-txt">提出状況</span></div>
+    <div class="contents-input-area"><span>期限内提出</span></div></div>
+</div></div></body></html>
+"""
+
+EXAM_SURVEY_ROWS_HTML = """
+<div id="examList" class="contents-detail"><div class="contents-list sortExamParent">
+  <div class="course-result-list contents-display-flex sortExamBlock clearfix">
+    <a class="course-view-examination-name exTitle bold-txt link-txt" href="/lms/course/examination/takeresult?idnumber=C1&amp;examinationId=5">第5回テスト</a>
+    <div class="course-view-examination-period exPeriod">2026/11/05 13:20 ～ 2026/11/05 14:50</div>
+    <div class="course-view-examination-status"><p class="exAnswerStatus">解答済</p></div>
+    <div class="control-list-txt"><div class="btn-control btnControl relativeBtn"><ul class="control-menu">
+      <li class="control-list"><a class="control-menu-colomn" href="/lms/course/examination/takeresult?idnumber=C1&amp;examinationId=5">結果表示</a></li></ul></div></div></div>
+  <div class="course-result-list contents-display-flex sortExamBlock clearfix">
+    <a class="course-view-examination-name exTitle bold-txt link-txt" href="/lms/course/examination/taketop?idnumber=C1&amp;examinationId=6">第6回テスト</a>
+    <div class="course-view-examination-period exPeriod">2026/11/12 13:20 ～ 2026/11/12 14:50</div>
+    <div class="course-view-examination-status"><p class="exAnswerStatus"></p></div></div>
+</div></div>
+<div id="surveyList" class="contents-detail"><div class="contents-list">
+  <div class="course-result-list contents-display-flex clearfix sortSurveyBlock">
+    <a class="course-view-questionnaire-name bold-txt link-txt surveyTitle" href="/lms/course/surveys/take?idnumber=C1&amp;surveyId=7">アンケートA</a>
+    <div class="course-view-questionnaire-period surveyPeriod">2026/10/06 11:40 ～ 2026/10/13 10:40</div>
+    <div class="course-view-questionnaire-open-date surveyOpenDate"></div>
+    <div class="control-list-txt"><div class="btn-control btnControl relativeBtn"><ul class="control-menu">
+      <li class="control-list"><a class="control-menu-colomn" href="/lms/course/surveys/takeresult?idnumber=C1&amp;surveyId=7">回答確認</a></li></ul></div></div></div>
+  <div class="course-result-list contents-display-flex clearfix sortSurveyBlock">
+    <a class="course-view-questionnaire-name bold-txt link-txt surveyTitle" href="/lms/course/surveys/take?idnumber=C1&amp;surveyId=8">アンケートB</a>
+    <div class="course-view-questionnaire-period surveyPeriod">2026/05/27 13:00 ～ 9999/12/31 22:00</div>
+    <div class="course-view-questionnaire-open-date surveyOpenDate"></div>
+    <div class="control-list-txt"><div class="btn-control btnControl relativeBtn"><ul class="control-menu">
+      <li class="control-list"><a class="control-menu-colomn" href="/lms/course/surveys/take?idnumber=C1&amp;surveyId=8">回答する</a></li></ul></div></div></div>
+</div></div>
+"""
+
+ROW_CLASS_CATEGORY_HTML = """
+<div class="course-result-list contents-display-flex materialCss clearfix"><a class="material-file-name link-txt fileDownload">第3回課題.pdf</a></div>
+<div class="course-result-list contents-display-flex sortInformationBlock"><a class="infoTitle">出席について</a></div>
+"""
+
+
+def test_report_contents_is_read_from_the_quill_script_not_the_page_text():
+    detail = parse_assignment_detail(REPORT_DETAIL_HTML, idnumber="C1", report_id="9")
+    assert detail["body"] == "説明文の本体\n\n$x^2$2 行目"
+    assert "タイトル" not in detail["body"] and "課題A" not in detail["body"]
+    assert detail["available_from"] == "2026-11-17T11:40"
+    assert detail["deadline"] == "2026-11-24T10:40"
+    assert detail["submission_status"] == "submitted"
+
+
+def test_report_contents_absent_on_a_page_with_only_the_submission_text():
+    detail = parse_assignment_detail(SUBMISSION_TEXT_ONLY_HTML, idnumber="C1", report_id="9")
+    assert detail["body"] is None
+
+
+def test_exam_answer_status_reads_only_the_state_cell():
+    page = parse_course_page(EXAM_SURVEY_ROWS_HTML, idnumber="C1")
+    rows = {item["stable_id"]: item for item in page["contents"]}
+    assert rows["test/C1/5"]["submission_status"] == "submitted"
+    # A blank cell shows no state; it is not a claim that the test was not taken.
+    assert rows["test/C1/6"]["submission_status"] is None
+
+
+def test_survey_control_menu_decides_the_answer_status():
+    page = parse_course_page(EXAM_SURVEY_ROWS_HTML, idnumber="C1")
+    rows = {item["stable_id"]: item for item in page["contents"]}
+    assert rows["survey/C1/7"]["submission_status"] == "submitted"
+    assert rows["survey/C1/8"]["submission_status"] == "not_submitted"
+
+
+def test_row_class_category_beats_words_in_the_title():
+    page = parse_course_page(ROW_CLASS_CATEGORY_HTML, idnumber="C1")
+    rows = {item["title"]: item for item in page["contents"]}
+    assert rows["第3回課題.pdf"]["category"] == "material"
+    assert rows["出席について"]["category"] == "announcement"
+    assert rows["第3回課題.pdf"]["stable_id"].startswith("material/C1/")
+    assert rows["出席について"]["stable_id"].startswith("announcement/C1/")

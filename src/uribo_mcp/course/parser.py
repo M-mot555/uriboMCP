@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urljoin, urlparse
 from bs4 import BeautifulSoup, Tag
 
 from .models import Attachment, CourseContent, CoursePage
+from .quill import quill_text
 
 _ID_KEYS = ("materialId", "reportId", "assignmentId", "surveyId", "examinationId", "testId", "attendanceId", "infoId", "contentId", "id")
 _CATEGORY_BY_KEY = {
@@ -36,6 +37,16 @@ _CATEGORY_BY_MODULE = {
     "attendance": "attendance",
 }
 _CATEGORY_WORDS = (("アンケート", "survey"), ("出席", "attendance"), ("テスト", "test"), ("試験", "test"), ("課題", "assignment"), ("レポート", "assignment"), ("お知らせ", "announcement"), ("教材", "material"), ("資料", "material"))
+# BEEF+ marks what a row is with its class.  Titles are written by people, so a
+# file named "第3回課題.pdf" or an announcement about 出席 says nothing about the
+# row's kind; the class is checked before any word in the row.
+_CATEGORY_BY_ROW_CLASS = {
+    "materialCss": "material",
+    "sortInformationBlock": "announcement",
+    "sortExamBlock": "test",
+    "sortSurveyBlock": "survey",
+    "sortReportBlock": "assignment",
+}
 
 
 def _clean(value: str | None) -> str:
@@ -72,11 +83,25 @@ def _href_id(href: str) -> tuple[str | None, str | None, str | None]:
     return idnumber, None, None
 
 
+def _row_class_category(element: Tag) -> str | None:
+    row = element.find_parent(class_="course-result-list")
+    for candidate in (element, row):
+        if candidate is None:
+            continue
+        for name in candidate.get("class") or []:
+            if name in _CATEGORY_BY_ROW_CLASS:
+                return _CATEGORY_BY_ROW_CLASS[name]
+    return None
+
+
 def _category(element: Tag, href: str | None = None) -> str:
     if href:
         _, _, from_url = _href_id(href)
         if from_url:
             return from_url
+    from_row = _row_class_category(element)
+    if from_row:
+        return from_row
     module = str(element.get("data-module") or element.get("data-type") or "").casefold()
     if module in _CATEGORY_BY_MODULE:
         return _CATEGORY_BY_MODULE[module]
@@ -330,6 +355,54 @@ def _status(text: str) -> str | None:
     return None
 
 
+def _survey_status(element: Tag) -> str | None:
+    """Read a survey row only from the links in its control menu.
+
+    The title link is a ``take`` link in some rows and does not say whether the
+    survey was answered; the menu shows ``takeresult`` once it has been.
+    """
+    menu = element.select_one(".control-menu") or element.select_one(".control-list-txt")
+    if menu is None:
+        return None
+    links = [str(anchor.get("href") or "") for anchor in menu.select("a[href]")]
+    if any("takeresult" in href for href in links):
+        return "submitted"
+    if any("/surveys/take?" in href for href in links):
+        return "not_submitted"
+    return None
+
+
+def _exam_status(element: Tag) -> str | None:
+    """Read a test row from its answer-state cell only.
+
+    An empty cell means BEEF+ shows no state; it is not a claim that the test
+    was not taken.
+    """
+    answer = element.select_one(".exAnswerStatus")
+    if answer is None:
+        return None
+    answer_text = _text(answer)
+    if not answer_text:
+        return None
+    if "解答済" in answer_text:
+        return "submitted"
+    return _status(answer_text)
+
+
+def _row_status(element: Tag, category: str, raw_text: str) -> str | None:
+    """Read the state from the cell that shows it for this kind of row.
+
+    Reading the whole row would pick up words in titles (a material called
+    "テスト" is not a test).
+    """
+    classes = set(element.get("class") or [])
+    if "sortExamBlock" in classes or category == "test":
+        return _exam_status(element)
+    if "sortSurveyBlock" in classes or category == "survey":
+        return _survey_status(element)
+    return _status(raw_text)
+
+
 def _title(element: Tag) -> str:
     candidate = element.select_one(
         ".title, .contents-title, .material-title, .report-title, "
@@ -422,10 +495,24 @@ def parse_course_page(html: str, *, idnumber: str | None = None, base_url: str =
         contents.append(CourseContent(
             stable_id=stable_id, category=category, title=content_title, url=href,
             body=_text(body_el) or None, published_at=published, deadline=deadline,
-            available_from=available_from, available_until=until, submission_status=_status(raw_text), group_title=group_title or None,
+            available_from=available_from, available_until=until, submission_status=_row_status(element, category, raw_text), group_title=group_title or None,
             attachments=attachments, metadata=metadata,
         ))
     return CoursePage(str(page_id), title, overview, tuple(contents)).to_dict()
+
+
+def _contents_field(root: Tag) -> str | None:
+    """Return the value of the ``内容`` field shown on a BEEF+ detail page."""
+    for header in root.select(".contents-header-txt"):
+        if "内容" not in _text(header):
+            continue
+        area = header.find_next_sibling(class_="contents-input-area")
+        if area is None:
+            continue
+        value = _text(area)
+        if value:
+            return value
+    return None
 
 
 def _parse_detail(html: str, *, category: str, idnumber: str | None, content_id: str | None, base_url: str) -> dict:
@@ -442,9 +529,20 @@ def _parse_detail(html: str, *, category: str, idnumber: str | None, content_id:
         available_from, period_end = _period(root)
         deadline = deadline or period_end
     body_el = root.select_one(".body, .description, .detail-body, .contents-detail")
+    body = _text(body_el) or text or None
+    if category == "assignment":
+        # An assignment's text is data in a Quill script, not markup (B-26).
+        # The 内容 field is the only fallback; the page's own header labels are
+        # not part of the body.
+        body = (
+            quill_text(html, "reportContents")
+            or _contents_field(root)
+            or _text(root.select_one(".body, .description, .detail-body"))
+            or None
+        )
     content = CourseContent(
         stable_id=f"{category}/{resolved_course}/{resolved_content}", category=category,
-        title=title, url=None, body=_text(body_el) or text or None, published_at=published,
+        title=title, url=None, body=body, published_at=published,
         deadline=deadline, available_from=available_from, available_until=until,
         submission_status=_status(text),
         attachments=_attachments(root, base_url, resolved_course),
