@@ -917,6 +917,51 @@ def test_restore_refuses_manifest_paths_that_leave_the_folders(settings, archive
     assert not (tmp_path / "escaped.pdf").exists() and not (settings.paths.data_dir.parent / "escaped.pdf").exists()
 
 
+@pytest.mark.parametrize("field", ["archived_rel", "original_rel"])
+@pytest.mark.parametrize("value", ["files\\1\\slides.pdf", "..\\..\\escaped.pdf", "a/b\\c.pdf"])
+def test_restore_refuses_manifest_paths_with_a_backslash(settings, archive_dir, field, value):
+    course = add_old_course(settings)
+    original = add_file(settings, course, 1, "slides.pdf", b"%PDF slides")
+    storage.archive(settings, before=BEFORE, to=archive_dir, apply=True, now=NOW)
+    manifest_path = archive_dir / "archive-manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["entries"]["1"][field] = value
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    payload, code = storage.restore(settings, source=archive_dir, apply=True)
+
+    assert code == 1 and payload["moved"] == 0 and "malformed" in payload["failed"][0]["error"]
+    assert not original.exists() and Path(local_path(settings, 1)).is_file()  # still archived, untouched
+
+
+def test_restore_reads_the_manifest_only_after_it_holds_the_sync_lock(settings, archive_dir, monkeypatch):
+    from filelock import Timeout
+
+    course = add_old_course(settings)
+    original = add_file(settings, course, 1, "slides.pdf", b"%PDF slides")
+    storage.archive(settings, before=BEFORE, to=archive_dir, apply=True, now=NOW)
+    real_load = storage._load_manifest
+    lock_was_held: list[bool] = []
+
+    def spy(directory):
+        probe = FileLock(str(settings.paths.lock_path))
+        try:
+            probe.acquire(timeout=0)
+        except Timeout:
+            lock_was_held.append(True)
+        else:
+            probe.release()
+            lock_was_held.append(False)
+        return real_load(directory)
+
+    monkeypatch.setattr(storage, "_load_manifest", spy)
+
+    payload, code = storage.restore(settings, source=archive_dir, apply=True)
+
+    assert code == 0 and payload["moved"] == 1 and original.exists()
+    assert lock_was_held == [True]
+
+
 def test_archive_twice_into_the_same_folder_keeps_the_earlier_records(settings, archive_dir):
     first = add_old_course(settings, "x-first", "First")
     add_file(settings, first, 1, "a.pdf", b"aaa")

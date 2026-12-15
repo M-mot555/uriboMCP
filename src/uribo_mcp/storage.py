@@ -671,6 +671,8 @@ def _relative_parts(text: Any) -> tuple[str, ...] | None:
     """A manifest path as parts, or ``None`` unless it is a plain relative path with no ``..``."""
     if not isinstance(text, str) or not text:
         return None
+    if "\\" in text:  # manifests are written with "/"; a backslash is another OS's separator
+        return None
     pure = PurePosixPath(text)
     if pure.is_absolute() or any(part in ("", ".", "..") for part in pure.parts) or ":" in text:
         return None
@@ -1152,10 +1154,6 @@ def restore(
     where = {"dir": str(source_dir)}
     if not (source_dir / MANIFEST_NAME).is_file():
         return _refusal("restore", apply, f"there is no {MANIFEST_NAME} in {source_dir}; nothing was changed", **where)
-    try:
-        manifest = _load_manifest(source_dir)
-    except ValueError as exc:
-        return _refusal("restore", apply, f"{exc}; nothing was changed", **where)
 
     lock: FileLock | None = None
     if apply:
@@ -1163,6 +1161,11 @@ def restore(
         if lock is None:
             return _refusal("restore", apply, _lock_refusal(settings), **where)
     try:
+        # Read the record only now: an archive or restore that held the lock may have just rewritten it.
+        try:
+            manifest = _load_manifest(source_dir)
+        except ValueError as exc:
+            return _refusal("restore", apply, f"{exc}; nothing was changed", **where)
         return _restore_locked(settings, source_dir, manifest, apply)
     finally:
         if lock is not None:
