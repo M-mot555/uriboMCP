@@ -57,6 +57,14 @@ REFUSED = [
     f"{BASE}/campusweb/portal.do?page=logout&ssoLogoutPage=/Shibboleth.sso/Logout",
     f"http://{HOST}/campusweb/",
     "https://knossos.center.kobe-u.ac.jp/campusweb/",
+    # The host must match as written: no userinfo, no port, no path parameters (RW3 S2).
+    f"https://user@{HOST}/campusweb/",
+    f"https://user:pw@{HOST}/campusweb/",
+    f"https://{HOST}:8443/campusweb/",
+    f"https://{HOST}:443/campusweb/",
+    f"https://{HOST.upper()}/campusweb/",
+    f"{BASE}/campusweb/campussquare.do;x?_flowId=KJW0001100-flow",
+    f"{BASE}/campusweb/;jsessionid=x",
 ]
 
 

@@ -456,6 +456,7 @@ _LINK_SEARCH_KEYS = frozenset(
 def guarded_get(driver, url: str, *, before=None) -> None:
     """Open ``url`` only if it is one of the five read-only Uribo-net forms.
 
+    The host must match exactly (no user info, no port, no path parameters).
     Allowed: the top page (no query), the favicon, a ``_flowId`` in
     URIBO_FLOWS, ``_eventId=dispKeijiListGenre`` and ``_eventId_linkSearch``
     (the latter two with a ``_flowExecutionKey``).  Every other event
@@ -467,7 +468,12 @@ def guarded_get(driver, url: str, *, before=None) -> None:
     from selenium.common.exceptions import TimeoutException
 
     parsed = urlparse(str(url))
-    if parsed.scheme != "https" or parsed.hostname != URIBO_HOST or parsed.fragment:
+    if (
+        parsed.scheme != "https"
+        or parsed.netloc != URIBO_HOST  # exactly the host: no userinfo, no port
+        or parsed.params
+        or parsed.fragment
+    ):
         raise PermissionError(f"Uribo-net URL refused: {_url_label(url)}")
     query = parse_qs(parsed.query, keep_blank_values=True)
     keys = set(query)
