@@ -123,11 +123,31 @@ def _read_pptx(path: Path, max_pages: int) -> list[DocumentPage]:
         return [DocumentPage(index + 1, _xml_text(archive.read(name))) for index, name in enumerate(names[:max_pages])]
 
 
+def _shared_strings(data: bytes) -> list[str]:
+    """Return one string per ``<si>`` so cell indexes keep pointing at the right entry.
+
+    Text is joined per entry (never split on whitespace): a space inside one
+    string must not shift every later index. Phonetic guides (``<rPh>``) are
+    not part of the cell value and are skipped.
+    """
+    try:
+        root = ElementTree.fromstring(data)
+    except ElementTree.ParseError:
+        return []
+    strings: list[str] = []
+    for item in root.findall("{*}si"):
+        parts = [node.text or "" for node in item.findall("{*}t")]
+        for run in item.findall("{*}r"):
+            parts.extend(node.text or "" for node in run.findall("{*}t"))
+        strings.append("".join(parts))
+    return strings
+
+
 def _read_xlsx(path: Path, max_pages: int) -> list[DocumentPage]:
     with zipfile.ZipFile(path) as archive:
-        shared = []
+        shared: list[str] = []
         if "xl/sharedStrings.xml" in archive.namelist():
-            shared = [text for text in _xml_text(archive.read("xl/sharedStrings.xml")).split(" ") if text]
+            shared = _shared_strings(archive.read("xl/sharedStrings.xml"))
         names = sorted(
             (name for name in archive.namelist() if re.fullmatch(r"xl/worksheets/sheet\d+\.xml", name)),
             key=lambda name: int(re.search(r"\d+", name).group()),

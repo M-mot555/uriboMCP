@@ -61,6 +61,41 @@ def test_office_open_xml_fallbacks_extract_document_slide_and_sheet_text(tmp_pat
     assert "セル値" in extract_document(xlsx).pages[0].text
 
 
+def _write_xlsx(path: Path, shared_strings_xml: str, sheet_xml: str) -> Path:
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("xl/sharedStrings.xml", shared_strings_xml)
+        archive.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+    return path
+
+
+def test_xlsx_shared_string_with_spaces_does_not_shift_later_cells(tmp_path):
+    """Regression for #22: a space inside one shared string shifted every later index."""
+    xlsx = _write_xlsx(
+        tmp_path / "spaces.xlsx",
+        "<sst><si><t>神戸 大学</t></si><si><t>計算論レポート</t></si><si><t>a b c</t></si><si><t>末尾</t></si></sst>",
+        "<worksheet><sheetData>"
+        "<row><c t='s'><v>0</v></c><c t='s'><v>1</v></c></row>"
+        "<row><c t='s'><v>2</v></c><c t='s'><v>3</v></c></row>"
+        "</sheetData></worksheet>",
+    )
+    assert extract_document(xlsx).pages[0].text == "神戸 大学\t計算論レポート\na b c\t末尾"
+
+
+def test_xlsx_shared_strings_handle_rich_text_empty_and_phonetic_entries(tmp_path):
+    xlsx = _write_xlsx(
+        tmp_path / "rich.xlsx",
+        "<sst xmlns='http://schemas.openxmlformats.org/spreadsheetml/2006/main'>"
+        "<si><r><t>前 半</t></r><r><t xml:space='preserve'> 後半</t></r></si>"
+        "<si><t></t></si>"
+        "<si><t>漢字</t><rPh sb='0' eb='2'><t>カンジ</t></rPh></si>"
+        "<si><t>最後</t></si></sst>",
+        "<worksheet xmlns='http://schemas.openxmlformats.org/spreadsheetml/2006/main'><sheetData>"
+        "<row><c t='s'><v>0</v></c><c t='s'><v>1</v></c><c t='s'><v>2</v></c><c t='s'><v>3</v></c></row>"
+        "</sheetData></worksheet>",
+    )
+    assert extract_document(xlsx).pages[0].text == "前 半 後半\t\t漢字\t最後"
+
+
 def test_program_source_is_read_as_text(tmp_path):
     """Regression for #17: source files used to be 'unsupported'."""
     source = tmp_path / "field.py"
