@@ -64,9 +64,12 @@ $claudeDesktop = [ordered]@{ mcpServers = [ordered]@{ "uribo-mcp" = $server } }
 $claudeDesktopPath = Join-Path $outputDirectoryFull "claude_desktop_config.json"
 Write-GeneratedTextFile -Path $claudeDesktopPath -Content (($claudeDesktop | ConvertTo-Json -Depth 8) + [Environment]::NewLine)
 
-$tomlProjectRoot = $projectRootFull.Replace("\\", "\\\\").Replace('"', '\\"')
-$tomlConfigPath = $configPathFull.Replace("\\", "\\\\").Replace('"', '\\"')
-$tomlUvCommand = $UvCommand.Replace("\\", "\\\\").Replace('"', '\\"')
+# TOML basic strings: escape each backslash and double quote. PowerShell's
+# escape character is the backtick, so '\' below is one literal backslash and
+# .Replace() is a plain (non-regex) substitution. Keep the backslash step first.
+$tomlProjectRoot = $projectRootFull.Replace('\', '\\').Replace('"', '\"')
+$tomlConfigPath = $configPathFull.Replace('\', '\\').Replace('"', '\"')
+$tomlUvCommand = $UvCommand.Replace('\', '\\').Replace('"', '\"')
 $codexFragment = @"
 [mcp_servers.uribo-mcp]
 command = "$tomlUvCommand"
@@ -108,8 +111,8 @@ $readme = @"
 Generated without changing any Claude or Codex user settings.
 
 1. Claude Desktop: merge claude_desktop_config.json into its existing mcpServers object.
-2. Claude Code: review and run .\\register-claude-code-user.ps1.
-3. Codex: either merge codex.toml.fragment into %USERPROFILE%\\.codex\\config.toml, or review and run .\\register-codex-user.ps1.
+2. Claude Code: review and run .\register-claude-code-user.ps1.
+3. Codex: either merge codex.toml.fragment into %USERPROFILE%\.codex\config.toml, or review and run .\register-codex-user.ps1.
 
 All paths are absolute and are stored as argument values, not shell-concatenated command lines.
 "@

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -76,6 +78,99 @@ def test_scripts_are_present_and_do_not_modify_user_client_configurations() -> N
         assert "claude mcp add" not in text or "register-claude-code-user.ps1" in generator
 
 
+def _ps_literal(token: str) -> str:
+    """Decode one PowerShell string literal that has no variable expansion."""
+    quote, body = token[0], token[1:-1]
+    if quote == "'":
+        return body.replace("''", "'")
+    assert "$" not in body, f"expandable literal not supported: {token}"
+    decoded: list[str] = []
+    index = 0
+    while index < len(body):
+        char = body[index]
+        if char == "`":  # PowerShell's escape character; backslash is NOT one
+            decoded.append(body[index + 1])
+            index += 2
+        elif char == '"' and body[index + 1 : index + 2] == '"':
+            decoded.append('"')
+            index += 2
+        else:
+            decoded.append(char)
+            index += 1
+    return "".join(decoded)
+
+
+_PS_LITERAL = r"""'(?:[^']|'')*'|"(?:[^"`]|`.|"")*\""""
+
+
+def _render_codex_fragment(script: str, project: str, config: str, uv: str) -> str:
+    """Re-run the codex.toml.fragment generation of New-ClientConfigs.ps1 in Python.
+
+    Reads the real script text: each ``$tomlX = $source.Replace(a, b)...`` line
+    is applied as plain (non-regex) .NET string replacement and the expandable
+    here-string is filled in, so a wrong escape in the script shows up here
+    even on a machine without PowerShell.
+    """
+    sources = {"projectRootFull": project, "configPathFull": config, "UvCommand": uv}
+    variables: dict[str, str] = {}
+    pattern = re.compile(r"^\$(toml\w+) = \$(\w+)((?:\.Replace\(.*?\))+)\s*$", re.MULTILINE)
+    for match in pattern.finditer(script):
+        value = sources[match.group(2)]
+        for old, new in re.findall(
+            rf"\.Replace\(\s*({_PS_LITERAL})\s*,\s*({_PS_LITERAL})\s*\)", match.group(3)
+        ):
+            value = value.replace(_ps_literal(old), _ps_literal(new))
+        variables[match.group(1)] = value
+    assert set(variables) == {"tomlProjectRoot", "tomlConfigPath", "tomlUvCommand"}
+
+    here = re.search(r'\$codexFragment = @"\r?\n(.*?)\r?\n"@', script, re.DOTALL)
+    assert here, "codex here-string not found"
+    return re.sub(r"\$(toml\w+)", lambda m: variables[m.group(1)], here.group(1)) + "\n"
+
+
+WINDOWS_PATHS = [
+    ("C:\\Users\\example\\uriboMCP", "C:\\Users\\example\\uriboMCP\\config.local.toml", "uv"),
+    (
+        "C:\\Users\\神戸 太郎\\神戸大学 プロジェクト",
+        "C:\\Users\\神戸 太郎\\神戸大学 プロジェクト\\config.local.toml",
+        "C:\\Program Files\\uv\\uv.exe",
+    ),
+    # \U, \n, \t, \x look like TOML escapes; a UNC prefix is a double backslash.
+    ("\\\\server\\share\\new\\table\\Users", "D:\\x00\\u1234\\config.local.toml", "C:\\bin\\uv.exe"),
+    ('C:\\odd "quoted" dir', "C:\\odd \"quoted\" dir\\c.toml", 'uv"x'),
+]
+
+
+@pytest.mark.parametrize(("project", "config", "uv"), WINDOWS_PATHS)
+def test_codex_fragment_is_valid_toml_for_windows_paths(project: str, config: str, uv: str) -> None:
+    """Regression for #21. Not executed by PowerShell here: the generation logic is replayed."""
+    script = (ROOT / "scripts" / "New-ClientConfigs.ps1").read_text(encoding="utf-8")
+    fragment = _render_codex_fragment(script, project, config, uv)
+
+    server = tomllib.loads(fragment)["mcp_servers"]["uribo-mcp"]
+    assert server["command"] == uv
+    assert server["args"] == ["--directory", project, "run", "uribo-mcp", "serve"]
+    assert server["cwd"] == project
+    assert server["env"]["URIBO_MCP_CONFIG"] == config
+
+
+def test_codex_fragment_replay_detects_the_unescaped_backslash_bug() -> None:
+    """The replay must fail on the pre-fix script, otherwise it proves nothing."""
+    broken = (
+        '$tomlProjectRoot = $projectRootFull.Replace("\\\\", "\\\\\\\\").Replace(\'"\', \'\\\\"\')\n'
+        '$tomlConfigPath = $configPathFull.Replace("\\\\", "\\\\\\\\").Replace(\'"\', \'\\\\"\')\n'
+        '$tomlUvCommand = $UvCommand.Replace("\\\\", "\\\\\\\\").Replace(\'"\', \'\\\\"\')\n'
+        '$codexFragment = @"\n[mcp_servers.uribo-mcp]\ncommand = "$tomlUvCommand"\n'
+        'args = ["--directory", "$tomlProjectRoot"]\ncwd = "$tomlProjectRoot"\n'
+        '[mcp_servers.uribo-mcp.env]\nURIBO_MCP_CONFIG = "$tomlConfigPath"\n"@\n'
+    )
+    fragment = _render_codex_fragment(
+        broken, "C:\\Users\\example\\uriboMCP", "C:\\Users\\example\\c.toml", "uv"
+    )
+    with pytest.raises(tomllib.TOMLDecodeError):
+        tomllib.loads(fragment)
+
+
 @pytest.mark.skipif(
     sys.platform != "win32",
     reason="Windows client-material generation",
@@ -120,6 +215,13 @@ def test_generator_and_doctor_preserve_absolute_unicode_paths(tmp_path: Path, sh
     assert server["args"][1] == str(project)
     assert server["env"]["URIBO_MCP_CONFIG"] == str(config)
     assert "神戸大学" in server["args"][1]
+
+    # #21: the generated Codex fragment must be readable TOML with the same paths.
+    codex = tomllib.loads((generated / "codex.toml.fragment").read_text(encoding="utf-8"))
+    codex_server = codex["mcp_servers"]["uribo-mcp"]
+    assert codex_server["args"][1] == str(project)
+    assert codex_server["cwd"] == str(project)
+    assert codex_server["env"]["URIBO_MCP_CONFIG"] == str(config)
     assert (generated / "register-claude-code-user.ps1").is_file()
     assert (generated / "register-codex-user.ps1").is_file()
 
