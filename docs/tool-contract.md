@@ -33,6 +33,7 @@ ISO 8601 も受け付け、JST に直してから比較します。DB 上で `av
 表 `class_sessions`（date・period・course_code・status・room など）を週ごとに入れ替えます。
 status は `kaiko`（開講）・`kyuko`（休講）・`hoko`（補講）・`kyoshitsu`（教室変更）・`jishu`（実習）です。
 日付見出しが読めない、または「週>>」リンクが無いページの週には触らず、status は error です。
+上の 5 つに無い状態のセルは `class_sessions` にも項目にも入れず、同期結果の `class_sessions.unknown_status` に件数だけ記録します（ページは失敗にしません）。
 `kaiko` 以外のセルは category `class_change`（ラベル「休講・補講」）の項目にもなり、
 source_id は `kyuko/{YYYYMMDD}/{時限}/{時間割コード}`、題名は「【休講】科目名 12/16 2限」の形、
 `metadata` は `status`・`room`・`date`・`period`・`course_code`、教室変更は `body` に新しい教室を入れます。

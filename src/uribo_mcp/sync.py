@@ -520,7 +520,8 @@ def _store_class_sessions(settings: Settings, pages, errors: list[str]) -> dict[
     deleted and re-inserted in one transaction, cells that are not ``kaiko``
     are upserted as ``class_change`` items (keeping the first ``published_at``),
     and ``kyuko/{YYYYMMDD}/`` rows of those dates that were not seen again
-    (a cancellation that was withdrawn) become unavailable.
+    (a cancellation that was withdrawn) become unavailable.  A cell whose status is
+    none of the five known ones is stored nowhere; ``unknown_status`` counts it.
     """
     from uribo_mcp.legacy.uribo import (
         KYUKO_PREFIX,
@@ -536,7 +537,15 @@ def _store_class_sessions(settings: Settings, pages, errors: list[str]) -> dict[
             weeks.append(parse_kyuko_week(html))
         except UriboPageError as exc:
             errors.append(f"kyuko week {index + 1}: {exc}")
-    summary = {"weeks": [], "sessions": 0, "created": 0, "updated": 0, "unchanged": 0, "unavailable": 0}
+    summary = {
+        "weeks": [],
+        "sessions": 0,
+        "created": 0,
+        "updated": 0,
+        "unchanged": 0,
+        "unavailable": 0,
+        "unknown_status": 0,
+    }
     if not weeks:
         return summary
     fetched_at = utc_now()
@@ -589,6 +598,7 @@ def _store_class_sessions(settings: Settings, pages, errors: list[str]) -> dict[
             )
             summary["weeks"].append(week.monday)
             summary["sessions"] += len(week.sessions)
+            summary["unknown_status"] += week.unknown_status
             for key in ("created", "updated", "unchanged"):
                 summary[key] += counts[key]
             summary["unavailable"] += unavailable

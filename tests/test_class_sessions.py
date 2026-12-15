@@ -450,3 +450,17 @@ def test_requests_per_sync_stay_within_the_limit(harness, genres) -> None:
     assert sum("_eventId_linkSearch" in url for url in opened) == 1
     assert sum(url == PORTFOLIO for url in opened) == 1
     assert all("detailRishu" not in url and "_eventId=confirm" not in url for url in opened)
+
+
+def test_cell_with_an_unknown_status_is_counted_and_stored_nowhere(harness) -> None:
+    """``kyuko-somethingnew`` is neither a class_session nor an item; the page still syncs (RW3 S4)."""
+    settings, site, _ = harness
+    site.weeks[WEEK1] = kyuko_page(
+        WEEK1, {**CANCELLED, (3, 2): ("somethingnew", "3X555", "教室C", "科目Y")}
+    )
+    result = sync_module._sync_uribo(settings)  # does not raise: the page is not a failure
+    assert all(code != "3X555" for _, _, code in _sessions(settings))
+    assert list(_kyuko_items(settings)) == ["kyuko/20261216/2/3X999"]  # the known cancellation stays
+    assert _sessions(settings)[("2026-12-16", 2, "3X999")] == ("kyuko", "教室A")
+    assert result["class_sessions"]["weeks"] == ["2026-12-14", "2026-12-21"]
+    assert result["class_sessions"]["unknown_status"] == 1

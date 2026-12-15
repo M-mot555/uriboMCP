@@ -299,13 +299,16 @@ _PERIOD_HEADER = re.compile(r"(\d+)\s*限")
 class KyukoWeek:
     """One week of the class-cancellation screen (KHW0001100-flow).
 
-    ``monday`` is an ISO date; ``sessions`` holds every timetable cell with a
-    ``kyuko-*`` status (``kaiko`` included); ``next_href`` is the "週>>" link.
+    ``monday`` is an ISO date; ``sessions`` holds every timetable cell with one
+    of the ``KYUKO_STATUSES`` (``kaiko`` included); ``next_href`` is the "週>>"
+    link.  ``unknown_status`` counts the filled cells whose ``kyuko-*`` class is
+    not a known status: they are left out of ``sessions``.
     """
 
     monday: str
     next_href: str
     sessions: list[dict] = field(default_factory=list)
+    unknown_status: int = 0
 
     @property
     def dates(self) -> list[str]:
@@ -388,6 +391,8 @@ def parse_kyuko_week(html: str) -> KyukoWeek:
     header must show that week's dates.  A page without the table, without
     seven date headers in its first row, or without the "週>>" link raises
     UriboPageError; a week whose cells are all empty is a valid empty week.
+    A filled cell whose ``kyuko-*`` class is none of ``KYUKO_STATUSES`` is not
+    returned; ``KyukoWeek.unknown_status`` counts it and the page still parses.
     """
     from datetime import date, timedelta
 
@@ -431,6 +436,7 @@ def parse_kyuko_week(html: str) -> KyukoWeek:
         columns.extend([expected.isoformat()] * span)
 
     sessions: list[dict] = []
+    unknown_status = 0
     for row in rows[1:]:
         if date_headers(row):
             continue  # the date header row repeated at the bottom
@@ -456,9 +462,18 @@ def parse_kyuko_week(html: str) -> KyukoWeek:
             if status is None:
                 continue
             session = _session_from_cell(td, status, columns[column], period)
-            if session is not None:
-                sessions.append(session)
-    return KyukoWeek(monday=monday.isoformat(), next_href=_next_week_link(soup)[0], sessions=sessions)
+            if session is None:
+                continue
+            if status not in KYUKO_STATUSES:
+                unknown_status += 1  # a new state of the page: counted, never stored
+                continue
+            sessions.append(session)
+    return KyukoWeek(
+        monday=monday.isoformat(),
+        next_href=_next_week_link(soup)[0],
+        sessions=sessions,
+        unknown_status=unknown_status,
+    )
 
 
 def class_change_title(session: dict) -> str:
