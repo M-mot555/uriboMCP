@@ -274,9 +274,9 @@ def test_get_deadlines_tolerates_bad_metadata(settings) -> None:
             conn.execute(
                 """INSERT INTO items
                    (id,source,source_id,category,title,course_name,deadline,
-                    importance,is_read,is_done,metadata_json)
+                    importance,is_read,is_done,metadata_json,available)
                    VALUES ((SELECT MAX(id)+1 FROM items),'beef',?,'assignment',?,?,?,
-                           'action_required',0,0,?)""",
+                           'action_required',0,0,?,1)""",
                 (f"assignment/{label}", label, COURSE, DEADLINE, raw),
             )
         conn.commit()

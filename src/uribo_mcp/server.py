@@ -12,6 +12,20 @@ from uribo_mcp.legacy.common import is_done_effective
 from uribo_mcp.repository import Repository, normalize_search
 
 JST = timezone(timedelta(hours=9))
+
+
+def _as_naive_jst(value: datetime) -> datetime:
+    """Return ``value`` as a naive JST datetime (the form stored in the DB)."""
+    if value.tzinfo is None:
+        return value
+    return value.astimezone(JST).replace(tzinfo=None)
+
+
+def _parse_iso_jst(value: str) -> datetime:
+    """Parse an ISO 8601 string (``Z`` and offsets allowed) to naive JST."""
+    return _as_naive_jst(datetime.fromisoformat(value.replace("Z", "+00:00")))
+
+
 INSTRUCTIONS = """\
 Personal, local-only Kobe University information server. Use only the configured
 user's own account. Prefer cached data and call start_refresh only when freshness
@@ -96,18 +110,18 @@ def tool_get_deadlines(
     include_done: bool = False,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    now = now or datetime.now(JST)
+    now = _as_naive_jst(now or datetime.now(JST))
     if days_ahead is None and date_from is None and date_to is None:
         days_ahead = 14
     start = (
-        datetime.fromisoformat(date_from)
+        _parse_iso_jst(date_from)
         if date_from
         else datetime.combine(now.date(), datetime.min.time())
         if days_ahead is not None
         else None
     )
     end = (
-        datetime.combine(datetime.fromisoformat(date_to).date(), datetime.max.time())
+        datetime.combine(_parse_iso_jst(date_to).date(), datetime.max.time())
         if date_to
         else datetime.combine(
             now.date() + timedelta(days=max(0, int(days_ahead))),
@@ -118,7 +132,8 @@ def tool_get_deadlines(
     )
     with database(settings.paths.db_path, readonly=True) as conn:
         rows = conn.execute(
-            "SELECT * FROM items WHERE deadline IS NOT NULL AND deadline<>''"
+            "SELECT * FROM items WHERE available=1 "
+            "AND deadline IS NOT NULL AND deadline<>''"
         ).fetchall()
         items = []
         for row in rows:
@@ -127,7 +142,10 @@ def tool_get_deadlines(
             ):
                 continue
             due = webdata.parse_dt(row["deadline"])
-            if not due or (start and due < start) or (end and due > end):
+            if not due:
+                continue
+            due = _as_naive_jst(due)
+            if (start and due < start) or (end and due > end):
                 continue
             items.append(_public_legacy(webdata.map_item(row)))
     items.sort(key=lambda value: value.get("deadline") or "")

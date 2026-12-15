@@ -47,7 +47,7 @@ def map_item(row, *, include_body: bool = False) -> dict[str, Any]:
 
 
 def get_actions(conn) -> list[dict]:
-    rows = conn.execute("SELECT * FROM items WHERE category IN ('assignment','test','survey') AND is_done=0 AND deadline IS NOT NULL ORDER BY deadline").fetchall()
+    rows = conn.execute("SELECT * FROM items WHERE available=1 AND category IN ('assignment','test','survey') AND is_done=0 AND deadline IS NOT NULL ORDER BY deadline").fetchall()
     return [map_item(row, include_body=True) for row in rows if is_actionable_open(row["category"], row["is_done"], row["deadline"], row["metadata_json"])]
 
 
@@ -58,7 +58,7 @@ def get_feed(conn, now: datetime | None = None, *, limit: int = 100) -> list[dic
 
 def get_inbox(conn, now: datetime | None = None) -> list[dict]:
     """Return newest items with alternate members of a dedup cluster attached."""
-    rows = conn.execute("SELECT * FROM items ORDER BY COALESCE(published_at,created_at) DESC, id DESC").fetchall()
+    rows = conn.execute("SELECT * FROM items WHERE available=1 ORDER BY COALESCE(published_at,created_at) DESC, id DESC").fetchall()
     by_cluster: dict[int, list] = {}
     for row in rows:
         if row["cluster_id"] is not None: by_cluster.setdefault(row["cluster_id"], []).append(row)
@@ -146,7 +146,7 @@ def delete_course_note(conn, note_id: int) -> bool:
 
 
 def get_course_related(conn, course_names: list[str], *, announcement_limit: int = 10) -> dict[str, Any]:
-    names = {_normalize_course(x) for x in course_names}; rows = [r for r in conn.execute("SELECT * FROM items WHERE course_name IS NOT NULL") if _normalize_course(r["course_name"]) in names]
+    names = {_normalize_course(x) for x in course_names}; rows = [r for r in conn.execute("SELECT * FROM items WHERE available=1 AND course_name IS NOT NULL") if _normalize_course(r["course_name"]) in names]
     open_items = [map_item(r) for r in rows if is_actionable_open(r["category"], r["is_done"], r["deadline"], r["metadata_json"])]
     open_items.sort(key=lambda x: x["deadline"] or "")
     announcements = [map_item(r) for r in rows if r["category"] in {"announcement", "event", "material"}][:announcement_limit]
