@@ -195,13 +195,29 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Install-ScheduledS
 
 ## 更新とアンインストール
 
-更新:
+更新（再ダウンロードは不要）。先にユーザーへ、Claude / Codex などの MCP クライアントを閉じること、
+同期が走っていないこと（定期同期の実行中でないこと）を確認してもらう。
 
 ```powershell
 cd "<INSTALL_DIR>"
-git pull
-uv sync
+uv run --directory "<INSTALL_DIR>" python -m uribo_mcp update --check   # 何も変えずに遅れを確認
+uv run --directory "<INSTALL_DIR>" python -m uribo_mcp update           # 更新する
 ```
+
+Windows では `uv run uribo-mcp update` ではなく、上のように `python -m uribo_mcp update` で起動する
+（`uribo-mcp.exe` を実行中のまま `uv sync` が `.venv` を置き換えられないため。`uribo-mcp.exe` から
+起動すると、この形を案内して終了コード 2 で止まる）。macOS / Linux では `uv run uribo-mcp update` でもよい。
+
+`update` は `git fetch` → `git pull --ff-only` → `uv sync --locked` → `uribo-mcp doctor` を順に行い、
+結果を JSON（`status`、`old_head`、`new_head`、`behind`、`steps`、`next_steps`）で出す。
+終了コードは次のとおり。
+
+| 終了コード | `status` | 意味と対応 |
+|---|---|---|
+| 0 | `up_to_date` / `check` / `updated` | 最新、`--check` の報告（遅れているコミットを `commits` に一覧）、または更新完了。`updated` のときは MCP クライアント（`uribo-mcp serve`）を再起動してもらう |
+| 1 | `failed` | `git fetch`・`git pull`・`uv sync` のどれかが失敗した。**自動では巻き戻さない**。`old_head`・`new_head`・stderr の末尾と手順（クライアントを閉じて `uv sync --locked`、または `git checkout <old_head>`）が出るので、ユーザーに伝えて指示を仰ぐ |
+| 2 | `refused` | 何も変えずに断った。理由は `reason`。コミットしていない変更がある、上流ブランチが無い、上流ブランチと分岐している、同期中（`sync.lock` が使用中）、git か uv が無い、Windows で `.venv` から動く他のプロセスがある、など。エージェントが `git reset` や `git stash` で作業ツリーを片づけない。ユーザーの変更かもしれない |
+| 3 | `not_git` | `.git` が無い（zip のダウンロードか MCPB）。何も変えない。`next_steps` のとおり、MCPB は新しい `.mcpb` を入れ直し、zip は新しいフォルダに `git clone` して `config.local.toml` を移す |
 
 アンインストール:
 

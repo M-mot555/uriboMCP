@@ -139,6 +139,29 @@ Windows タスクスケジューラに、全情報を毎日 7:00、BEEF+ を 8:0
 ウィンドウは表示されず、入力フォーカスも奪いません。Windows にログオンしている間だけ動きます。
 変更のない教材は再取得しません。ログは `<data>\logs` に残ります。
 
+## 更新
+
+`git clone` で入れた場合は、再ダウンロードせずに更新できます。MCP クライアントを閉じ、同期が走っていない
+ことを確かめてから実行します。
+
+```powershell
+uv run --directory "$env:USERPROFILE\uriboMCP" python -m uribo_mcp update --check   # 遅れの確認だけ（何も変えません）
+uv run --directory "$env:USERPROFILE\uriboMCP" python -m uribo_mcp update           # 更新
+```
+
+`git pull --ff-only`、`uv sync --locked`、`uribo-mcp doctor` の順に実行し、結果を JSON で出します。
+Windows では `uribo-mcp.exe` を実行中のまま `.venv` を置き換えられないため、`uv run uribo-mcp update` ではなく
+上の `python -m uribo_mcp update` を使います（macOS / Linux では `uv run uribo-mcp update` でも動きます）。
+更新したら MCP クライアントを再起動してください。
+
+- 終了コード 0: 最新、`--check` の報告、または更新完了
+- 終了コード 2: 何も変えずに断りました。コミットしていない変更がある、上流ブランチが無い、上流ブランチと分岐している、
+  同期中、Windows で `.venv` を使う他のプロセスがある、のどれかです（理由は JSON の `reason`）
+- 終了コード 1: `git` か `uv sync` が失敗しました。自動では巻き戻しません。JSON に更新前後のコミットと
+  手で直す手順が出ます
+- 終了コード 3: `.git` が無い（zip で入れた、または MCPB）ため更新できません。MCPB は新しい `.mcpb` を
+  入れ直し、zip は新しいフォルダに `git clone` して `config.local.toml` を移します
+
 ## 安全のための設計
 
 - 自分のアカウントだけを対象にし、読み取りしかしません。課題の提出、テスト・アンケートの

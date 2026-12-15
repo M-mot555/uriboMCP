@@ -76,6 +76,20 @@ def _parser() -> argparse.ArgumentParser:
     legacy.add_argument("--from", dest="source", required=True, type=Path)
 
     commands.add_parser("doctor", help="run read-only setup checks")
+
+    update = commands.add_parser(
+        "update",
+        help="fast-forward this git checkout and re-sync its environment",
+        description=(
+            "git fetch, git pull --ff-only, uv sync --locked, then doctor. Nothing is "
+            "changed (exit 2) while the working tree has changes, the branch has no "
+            "upstream, it has diverged, or a sync is running. A failed uv sync is never "
+            "rolled back automatically (exit 1). Exit 3: not a git checkout."
+        ),
+    )
+    update.add_argument(
+        "--check", action="store_true", help="only report how far behind upstream this checkout is"
+    )
     return parser
 
 
@@ -158,6 +172,23 @@ def run_setup(args) -> int:
         return 2
     _print(result)
     return 0 if result.get("ok") else 1
+
+
+def run_update_command(args) -> int:
+    """Print the JSON result of `update`; the exit code is the result's (0/1/2/3)."""
+    from uribo_mcp.update import run_update
+
+    def lock_path() -> Path:
+        return _settings(args).paths.lock_path
+
+    passthrough: list[str] = []
+    if args.config:
+        passthrough += ["--config", str(args.config)]
+    if args.root:
+        passthrough += ["--root", str(args.root)]
+    result = run_update(check=args.check, lock_path=lock_path, doctor_args=passthrough)
+    _print(result.to_dict())
+    return result.exit_code
 
 
 def _login_verifier():
@@ -274,6 +305,8 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.command == "setup":
         return run_setup(args)
+    if args.command == "update":
+        return run_update_command(args)
     settings = _settings(args)
     if args.command == "auth":
         if args.auth_command == "setup":
@@ -332,4 +365,4 @@ def main(argv: list[str] | None = None) -> int:
     return 2
 
 
-__all__ = ["doctor", "main", "run_setup"]
+__all__ = ["doctor", "main", "run_setup", "run_update_command"]
