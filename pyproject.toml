@@ -22,7 +22,6 @@ dependencies = [
   # Held below 2: mcp 2 removed mcp.server.fastmcp (now MCPServer), which server.py imports.
   "mcp>=1.27,<2",
   "pdfplumber>=0.11",
-  "Pillow>=11.0",
   "python-dotenv>=1.0",
   "requests>=2.32",
   "selenium>=4.27",
