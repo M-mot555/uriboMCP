@@ -162,6 +162,30 @@ Windows では `uribo-mcp.exe` を実行中のまま `.venv` を置き換えら�
 - 終了コード 3: `.git` が無い（zip で入れた、または MCPB）ため更新できません。MCPB は新しい `.mcpb` を
   入れ直し、zip は新しいフォルダに `git clone` して `config.local.toml` を移します
 
+## 容量の確認と削減
+
+```powershell
+uv run uribo-mcp storage                        # 容量の内訳（読むだけ）
+uv run uribo-mcp storage prune                  # 削減の計画と見込み量だけを出す（何も変えません）
+uv run uribo-mcp storage prune --apply          # 実際に削減する
+uv run uribo-mcp storage prune --vacuum --apply # データベースも詰める（前後のサイズが出る）
+```
+
+`storage` は教材キャッシュ（科目・学期・拡張子ごと）、重複、孤立ファイル、データベースとログの大きさ、
+各表の行数を JSON で出します。学期が見出しではなく idnumber からの推定のときは `term_estimated: true` です。
+CLI だけの機能で、MCP ツールには出しません。
+
+`storage prune` は `--orphans`（`--logs`、`--history`）で対象を選びます（何も付けなければこの 3 つ。`--vacuum` は必ず明示）。
+`--apply` が無ければ何も変えません。`--apply` は `sync.lock` を取り、同期中なら何もせず終了コード 2 で止まります。
+
+- `--orphans`: どの添付からも参照されず、参照されているファイルとバイト単位で同一のキャッシュファイルだけを消します。
+  参照されている重複や、同一の相手がいない孤立ファイルは表示だけで、教材は自動では消しません
+- `--logs`: ジョブのログを、ジョブ終了（記録が無ければファイルの更新）から 30 日後に消します。1 MiB を超えた `*.out` と `scheduler.log` は `.1` に回します
+- `--history`: `sync_jobs` は終了から 30 日、`scrape_log` は 90 日（ソースごとの最新行と最新の成功行は残す）、`item_revisions` は 365 日を超えた行を消します
+- `--vacuum`: 削除の後に VACUUM を行います
+
+終了コード: 0 / 1（一部の削除に失敗。JSON の `failed` に出る）/ 2（同期中で断った）。
+
 ## 安全のための設計
 
 - 自分のアカウントだけを対象にし、読み取りしかしません。課題の提出、テスト・アンケートの

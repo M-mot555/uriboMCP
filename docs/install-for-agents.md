@@ -228,3 +228,11 @@ claude mcp remove uribo-mcp --scope user
 
 その後 `<INSTALL_DIR>` と `<DATA_DIR>` を削除し、Windows の「資格情報マネージャー」
 （Windows 資格情報）で `uribo-mcp` を含む項目を削除する。
+
+## 容量の確認と削減
+
+ユーザーが「容量が大きい」と言ったら、まず `uv run uribo-mcp storage`（読むだけ）で内訳を見せる。
+削減は `uv run uribo-mcp storage prune` で計画を出して見せ、ユーザーが了承してから `--apply` を付ける
+（`--apply` は同期中だと終了コード 2 で止まる。待ってやり直す）。消すのは「どの添付からも参照されず、参照中のファイルと
+同一のキャッシュファイル」、古いログ、古い履歴の行だけで、教材は消えない。`--vacuum` を足すとデータベースも詰める。
+`storage` と `storage prune` は MCP ツールには無い。エージェントがファイルを自分で消さない。

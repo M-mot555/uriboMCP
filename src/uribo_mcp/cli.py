@@ -90,6 +90,38 @@ def _parser() -> argparse.ArgumentParser:
     update.add_argument(
         "--check", action="store_true", help="only report how far behind upstream this checkout is"
     )
+
+    storage = commands.add_parser(
+        "storage",
+        help="show what takes disk space (read-only); `storage prune` trims it",
+        description=(
+            "Without a subcommand: print cache, database and log sizes as JSON. "
+            "`storage prune` only prints a plan unless --apply is given."
+        ),
+    )
+    storage_commands = storage.add_subparsers(dest="storage_command")
+    prune = storage_commands.add_parser(
+        "prune",
+        help="plan or run safe trims (nothing changes without --apply)",
+        description=(
+            "Shows what would be removed and how much space it frees. Only cache files that "
+            "no attachment refers to and that are byte-identical to a referenced file are "
+            "deleted; course material is never deleted automatically. With none of "
+            "--orphans/--logs/--history the three are selected (--vacuum is always explicit). "
+            "--apply takes sync.lock and exits 2 while a sync is running."
+        ),
+    )
+    prune.add_argument("--orphans", action="store_true", help="orphan cache files identical to a kept file")
+    prune.add_argument(
+        "--logs", action="store_true", help="job logs 30 days after the job ended; rotate big *.out and scheduler.log"
+    )
+    prune.add_argument(
+        "--history",
+        action="store_true",
+        help="sync_jobs 30 days, scrape_log 90 days (newest and newest ok per source kept), item_revisions 365 days",
+    )
+    prune.add_argument("--vacuum", action="store_true", help="VACUUM the database afterwards and show sizes")
+    prune.add_argument("--apply", action="store_true", help="actually do it (default: only show the plan)")
     return parser
 
 
@@ -189,6 +221,26 @@ def run_update_command(args) -> int:
     result = run_update(check=args.check, lock_path=lock_path, doctor_args=passthrough)
     _print(result.to_dict())
     return result.exit_code
+
+
+def run_storage_command(args) -> int:
+    """`storage` prints sizes (exit 0); `storage prune` prints a plan or its result (0 / 1 / 2)."""
+    from uribo_mcp import storage
+
+    settings = _settings(args)
+    if args.storage_command == "prune":
+        payload, code = storage.prune(
+            settings,
+            orphans=args.orphans,
+            logs=args.logs,
+            history=args.history,
+            vacuum=args.vacuum,
+            apply=args.apply,
+        )
+        _print(payload)
+        return code
+    _print(storage.storage_report(settings))
+    return 0
 
 
 def _login_verifier():
@@ -307,6 +359,8 @@ def main(argv: list[str] | None = None) -> int:
         return run_setup(args)
     if args.command == "update":
         return run_update_command(args)
+    if args.command == "storage":
+        return run_storage_command(args)
     settings = _settings(args)
     if args.command == "auth":
         if args.auth_command == "setup":
@@ -365,4 +419,4 @@ def main(argv: list[str] | None = None) -> int:
     return 2
 
 
-__all__ = ["doctor", "main", "run_setup", "run_update_command"]
+__all__ = ["doctor", "main", "run_setup", "run_storage_command", "run_update_command"]
