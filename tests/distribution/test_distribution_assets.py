@@ -171,6 +171,120 @@ def test_codex_fragment_replay_detects_the_unescaped_backslash_bug() -> None:
         tomllib.loads(fragment)
 
 
+def _replay_quote_task_argument(script: str, value: str) -> str:
+    """Replay ``Quote-TaskArgument`` from Install-ScheduledSync.ps1 in Python.
+
+    Every ``.Replace`` / ``[regex]::Replace`` in the function body is applied
+    to the value in the order it appears, then the result is wrapped in double
+    quotes the way the function's ``return`` line does.  Any other operation
+    fails the test, so the replay cannot silently drift from the script.  Not
+    executed by PowerShell here.
+    """
+    body = re.search(r"function Quote-TaskArgument \{(.*?)\n\}", script, re.DOTALL)
+    assert body, "Quote-TaskArgument not found in Install-ScheduledSync.ps1"
+    text = body.group(1)
+    assert re.search(r"return '\"' \+ .+ \+ '\"'", text), text
+    operations = re.findall(
+        r"\$Value\.Replace\(\s*'(?:[^']|'')*'\s*,\s*'(?:[^']|'')*'\s*\)"
+        r"|\[regex\]::Replace\(\s*\$\w+\s*,\s*'(?:[^']|'')*'\s*,\s*'(?:[^']|'')*'\s*\)",
+        text,
+    )
+    assert operations, "Quote-TaskArgument applies no escaping"
+    escaped = value
+    for operation in operations:
+        literal = re.fullmatch(
+            r"\$Value\.Replace\(\s*('(?:[^']|'')*')\s*,\s*('(?:[^']|'')*')\s*\)",
+            operation,
+        )
+        regex = re.fullmatch(
+            r"\[regex\]::Replace\(\s*\$\w+\s*,\s*('(?:[^']|'')*')\s*,\s*('(?:[^']|'')*')\s*\)",
+            operation,
+        )
+        if literal:
+            escaped = escaped.replace(
+                _ps_literal(literal.group(1)), _ps_literal(literal.group(2))
+            )
+        elif regex:
+            escaped = re.sub(
+                _ps_literal(regex.group(1)),
+                _ps_literal(regex.group(2)).replace("$1", r"\1"),
+                escaped,
+            )
+        else:
+            raise AssertionError(f"unsupported Quote-TaskArgument step: {operation}")
+    return '"' + escaped + '"'
+
+
+def _windows_argv(command_line: str) -> list[str]:
+    """Split a command line the way CommandLineToArgvW does for quoting."""
+    args: list[str] = []
+    current: list[str] = []
+    in_quotes = False
+    index = 0
+    while index < len(command_line):
+        char = command_line[index]
+        if char == "\\":
+            run = 0
+            while index < len(command_line) and command_line[index] == "\\":
+                run += 1
+                index += 1
+            if index < len(command_line) and command_line[index] == '"':
+                current.append("\\" * (run // 2))
+                if run % 2:
+                    current.append('"')
+                else:
+                    in_quotes = not in_quotes
+                index += 1
+            else:
+                current.append("\\" * run)
+            continue
+        if char == '"':
+            if in_quotes and command_line[index + 1 : index + 2] == '"':
+                current.append('"')
+                index += 2
+                continue
+            in_quotes = not in_quotes
+            index += 1
+            continue
+        if char == " " and not in_quotes:
+            args.append("".join(current))
+            current = []
+            index += 1
+            continue
+        current.append(char)
+        index += 1
+    args.append("".join(current))
+    return args
+
+
+def test_scheduled_task_arguments_survive_trailing_backslashes() -> None:
+    """Issue #21 (補足): a path ending in ``\\`` must not escape its closing quote.
+
+    Not executed by PowerShell here: Quote-TaskArgument is replayed in Python
+    and the result is parsed with CommandLineToArgvW rules.
+    """
+    script = (ROOT / "scripts" / "Install-ScheduledSync.ps1").read_text(encoding="utf-8")
+    projects = (
+        "C:\\Users\\example\\uriboMCP",
+        "C:\\Users\\example\\uriboMCP\\",
+        "C:\\",
+        "\\\\server\\share\\",
+        'C:\\odd "quoted" dir\\',
+    )
+    for project in projects:
+        config = project.rstrip("\\") + "\\config.local.toml"
+        command_line = (
+            f"--root {_replay_quote_task_argument(script, project)} "
+            f"--config {_replay_quote_task_argument(script, config)}"
+        )
+        assert _windows_argv(command_line) == [
+            "--root",
+            project,
+            "--config",
+            config,
+        ], command_line
+
+
 @pytest.mark.skipif(
     sys.platform != "win32",
     reason="Windows client-material generation",

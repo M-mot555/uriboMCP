@@ -11,7 +11,11 @@ $ErrorActionPreference = "Stop"
 
 function Quote-TaskArgument {
     param([Parameter(Mandatory = $true)][string]$Value)
-    return '"' + $Value.Replace('"', '\"') + '"'
+    # A run of backslashes at the end of the value would escape the closing
+    # quote of the argument, so it is doubled (CommandLineToArgvW rules).
+    $escaped = $Value.Replace('"', '\"')
+    $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+    return '"' + $escaped + '"'
 }
 
 # $PSScriptRoot is empty inside param() defaults on Windows PowerShell 5.1, so resolve here.
