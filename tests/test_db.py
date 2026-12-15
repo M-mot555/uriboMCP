@@ -513,6 +513,26 @@ def test_schema_v3_survives_an_old_version_written_back(tmp_path: Path) -> None:
         assert conn.execute("SELECT count(*) FROM syllabi").fetchone()[0] == 1
 
 
+@pytest.mark.parametrize("readonly", [False, True])
+def test_opening_a_newer_schema_never_lowers_its_version(tmp_path: Path, readonly: bool) -> None:
+    """Older code that opens a database a newer release made must leave schema_version alone."""
+    path = tmp_path / "data.db"
+    newer = SCHEMA_VERSION + 1
+    with database(path) as conn:
+        conn.execute("UPDATE schema_meta SET value=? WHERE key='schema_version'", (str(newer),))
+        conn.commit()
+    with database(path, readonly=readonly) as conn:
+        assert db.schema_version(conn) == newer
+    conn = connect(path)
+    try:
+        initialize(conn)  # the writer path used by every sync
+        assert db.schema_version(conn) == newer
+    finally:
+        conn.close()
+    with database(path, readonly=True) as conn:
+        assert db.schema_version(conn) == newer
+
+
 def test_readonly_database_reads_under_writer_lock(tmp_path: Path) -> None:
     path = tmp_path / "data.db"
     with database(path) as conn:

@@ -401,7 +401,8 @@ def initialize(conn: sqlite3.Connection) -> None:
         conn.execute(
             "UPDATE items SET updated_at = COALESCE(updated_at, created_at, datetime('now'))"
         )
-    if schema_version(conn) != SCHEMA_VERSION:
+    current = schema_version(conn)
+    if current is None or current < SCHEMA_VERSION:  # never lower the version a newer release stored
         conn.execute(
             "INSERT INTO schema_meta(key, value) VALUES('schema_version', ?) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
