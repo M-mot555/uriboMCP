@@ -70,7 +70,7 @@ uribo-mcp が未登録です。https://github.com/Pinati-kobe/uriboMCP の
 `get_today` と `get_week` の `class_changes` に、通常どおり開講する以外のコマが入る。
 各行に `date`・`period`・`course_name`・`status`・`status_label`・`room` がある。
 
-- `status` は休講・補講・教室変更・自習など。`status_label` をそのまま伝える。
+- `status` は休講・補講・教室変更・実習など。`status_label` をそのまま伝える。
 - 時間割のコマにも `status`（週表示は `state`）が付く。教室変更のときの新しい教室は `room`。
 - 補講は、時間割に載っていないコマにも立つ。時間割の表だけでなく `class_changes` も見る。
 - 同じ内容は `search_items(category="class_change")` で項目としても引ける。
