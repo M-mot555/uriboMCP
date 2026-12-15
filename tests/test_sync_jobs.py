@@ -1,4 +1,6 @@
 import json
+import threading
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -8,8 +10,10 @@ from filelock import FileLock
 from uribo_mcp.cli import main
 from uribo_mcp.config import load_settings
 from uribo_mcp.db import database
+from uribo_mcp.repository import utc_now
 from uribo_mcp.sync import (
     get_refresh_status,
+    reclaim_orphaned_jobs,
     recover_stale_jobs,
     run_job,
     start_refresh,
@@ -182,3 +186,53 @@ def test_start_refresh_keeps_recent_queued_job(tmp_path: Path, monkeypatch) -> N
     assert result["started"] is False
     assert result["reason"] == "refresh_already_active"
     assert _job_status(settings, "waiting") == "queued"
+
+
+def test_run_job_waits_while_reclaim_orphaned_jobs_holds_the_lock(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A worker that starts during a reclaim must wait for the lock.
+
+    Wave1 review SUGGESTION 1: ``reclaim_orphaned_jobs`` holds the sync lock
+    for one database update.  A worker that calls ``lock.acquire(timeout=0)``
+    in that window failed its own job with 'Another refresh is already
+    running' instead of waiting.
+    """
+    settings = load_settings(root=tmp_path)
+    monkeypatch.setattr(
+        "uribo_mcp.sync.synchronize",
+        lambda *args, **kwargs: {"csi": {"status": "ok"}},
+    )
+    _insert_job(settings, "queued-job", "queued", _recent_timestamp())
+    real_utc_now = utc_now
+    reclaim_holding = threading.Event()
+
+    def slow_utc_now() -> str:
+        # Only the reclaim thread is slowed down: it marks the moment the lock
+        # is already held and keeps it for a second.
+        if threading.current_thread().name == "reclaim-holder":
+            reclaim_holding.set()
+            time.sleep(1.0)
+        return real_utc_now()
+
+    monkeypatch.setattr("uribo_mcp.sync.utc_now", slow_utc_now)
+    holder_errors: list[BaseException] = []
+
+    def hold_lock() -> None:
+        try:
+            reclaim_orphaned_jobs(settings)
+        except BaseException as exc:  # surfaced through the assertion below
+            holder_errors.append(exc)
+
+    holder = threading.Thread(target=hold_lock, name="reclaim-holder")
+    holder.start()
+    try:
+        assert reclaim_holding.wait(timeout=5), "reclaim never took the lock"
+        try:
+            run_job(settings, "queued-job")
+        except RuntimeError as exc:
+            pytest.fail(f"worker gave up while the reclaim held the lock: {exc}")
+    finally:
+        holder.join(timeout=10)
+    assert holder_errors == []
+    assert _job_status(settings, "queued-job") == "completed"

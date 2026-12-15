@@ -37,6 +37,11 @@ TIMETABLE_FIELDS = (
     "quarter",
     "idnumber",
 )
+# A worker that starts while another process holds the sync lock waits this
+# long for it.  reclaim_orphaned_jobs holds the lock for a single database
+# update, so a zero timeout would fail a job whose worker was merely starting
+# at that moment.  A real second sync still fails after the wait.
+LOCK_WAIT_SECONDS = 5.0
 
 
 def _timetable_values(rows: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
@@ -186,7 +191,7 @@ def run_job(settings: Settings, job_id: str) -> dict[str, Any]:
         if not job:
             raise KeyError(f"Unknown sync job: {job_id}")
     try:
-        with lock.acquire(timeout=0):
+        with lock.acquire(timeout=LOCK_WAIT_SECONDS):
             _set_job(settings, job_id, status="running", progress=0.01, step="starting")
             result = synchronize(
                 settings,
