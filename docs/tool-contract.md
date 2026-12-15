@@ -54,6 +54,13 @@ source_id は `kyuko/{YYYYMMDD}/{時限}/{時間割コード}`、題名は「【
 `{found, course, syllabus:{url, http_status, fetched_at, last_updated, fields:{見出し: 本文}, instructors:[{name, affiliation}], truncated}}`
 を返します（取得はしません。まだ無ければ `syllabus` は `null`、取得済みの 404 は `http_status` と空の `fields`）。
 `fields` は合計 `max_text_chars` 文字で切り、切ったときは `truncated` が `true` です。
+`list_courses` の列 `academic_year`・`term`・`course_code`・`instructors`・`schedule_text`・`summary` は、BEEF+ の
+科目ページ上部の見出しから同期のたびに保存します（年度・学期・時間割コード・担当教員の配列・
+曜日と時限（例 `木曜日 3 限`）・科目概要の本文）。`fields="full"` はこの 6 列と
+`metadata`（授業情報の本文 `online_info`、その更新日時 `online_updated_at` など）を返し、`fields="summary"` は
+`id`・`source`・`idnumber`・`course_code`・`course_name`・`academic_year`・`term`・`schedule_text`・`available` だけを返します
+（`instructors` と `summary` は `full` のみ）。見出しが無いページを読んだときは、保存済みの値を空で上書きせずそのまま残し、
+時間割の取得は科目の行を作る・復活させるだけで、これらの列を書き換えません（科目名だけは時間割の名前が優先です）。
 `list_courses`（`fields="full"`）は、科目の `academic_year` と時間割コードで `syllabi` を読み出し時に結び付け（`courses` には書きません）、
 `syllabus`（`{url, http_status, last_updated}` または `null`）と `shozoku_code` を足します。学期は
 `courses` の値 → シラバスの「開講区分」 → BEEF+ の idnumber からの推定の順で求め、`academic_year`・`term` にその値を入れます。
@@ -65,6 +72,16 @@ source_id は `kyuko/{YYYYMMDD}/{時限}/{時間割コード}`、題名は「【
 status_label, room, instructors`）。`get_week` は `cells[].room` を同じように補い、`cells[].state` に
 `kaiko` 以外の状態名（`kyuko` など）を入れ、`class_changes[]` にその週（月〜日）の一覧を返します。
 時間割に無い枠の補講は `cells` には出ず、`class_changes` にだけ出ます。
+
+BEEF+ の科目ページの読み取り（`list_course_content`・`get_course_content` の元データ）:
+
+- 課題の `body` は、課題詳細ページの Quill 編集欄（`reportContents`）の本文です。取れないときの予備は、見出しが
+  ちょうど「内容」の欄だけで、「提出内容」のような利用者自身の入力欄は読みません。どちらも無ければ `body` は `null` です。
+- テストの `submission_status` は、行の解答状態の欄（`exAnswerStatus`）だけから決めます（「解答済」は `submitted`）。
+  欄が空なら `null` で、「未受験」とは言いません。アンケートは行の操作メニューのリンクから決めます（結果リンクがあれば
+  `submitted`、回答リンクだけなら `not_submitted`）。行の題名の言葉（「テスト」など）は状態に使いません。
+- 行の種類（教材・お知らせ・テスト・アンケート・課題）は、行の CSS クラスがあればそれが先に決め、題名の言葉より優先します。
+- テスト・アンケート・出席の詳細ページは開きません。
 
 一覧の `fields` は後方互換のため `"full"` が既定です。必要な基本項目だけに
 絞る場合は `fields="summary"` を明示してください。検索の `include_text` も
