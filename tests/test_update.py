@@ -487,7 +487,8 @@ def test_cli_prints_json_and_returns_the_exit_code(monkeypatch, capsys):
     code = cli.main(["update", "--check"])
     assert code == 2
     payload = json.loads(capsys.readouterr().out)
-    assert payload["status"] == "refused" and payload["root"] == "/x"
+    # The CLI prints str(Path); that is "\\x" on Windows, so compare with the same conversion.
+    assert payload["status"] == "refused" and payload["root"] == str(Path("/x"))
     assert seen["check"] is True
 
 
