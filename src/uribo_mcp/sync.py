@@ -455,15 +455,42 @@ def _sync_pdf_calendar(settings: Settings) -> dict[str, Any]:
 
 
 def _sync_uribo(settings: Settings) -> dict[str, Any]:
-    from uribo_mcp.legacy.uribo import parse_keiji_list
-    from uribo_mcp.live import fetch_uribo_html
+    """Uribo-net notices: every genre list, hiding rows only after a full read.
 
-    return _upsert_snapshot(
-        settings,
-        source="uribo",
-        items=parse_keiji_list(fetch_uribo_html(settings)),
-        mark_missing=True,
-    )
+    A sign-in error or a start screen without the genre table raises before
+    anything is written.  Rows are marked unavailable only when every genre
+    with notices was read in full, and only rows under ``keiji/`` (other
+    Uribo-net rows such as class changes are owned by other screens).  A genre
+    that failed is reported as an error after the rows that were read are
+    stored; a genre that merely read fewer rows than shown leaves
+    ``complete: false`` with status ok.
+    """
+    from uribo_mcp.legacy.uribo import KEIJI_PREFIX, UriboPageError, collect_keiji
+    from uribo_mcp.live import fetch_uribo_pages
+
+    pages = fetch_uribo_pages(settings)
+    snapshot = collect_keiji(pages.keiji_top, pages.keiji_genres)
+    failures = [*pages.failures, *snapshot.failures]
+    complete = snapshot.complete and not failures
+    with database(settings.paths.db_path) as conn:
+        repository = Repository(conn)
+        result = ingest_items(repository, snapshot.items)
+        result["unavailable"] = (
+            repository.mark_items_missing(
+                source="uribo",
+                seen_source_ids=result["seen_source_ids"],
+                source_id_prefixes=(KEIJI_PREFIX,),
+            )
+            if complete
+            else 0
+        )
+        result.pop("seen_source_ids", None)
+    result["complete"] = complete
+    if snapshot.shortfalls:
+        result["shortfalls"] = snapshot.shortfalls
+    if failures:
+        raise UriboPageError("; ".join(failures))
+    return result
 
 
 def _sync_mail(settings: Settings) -> dict[str, Any]:

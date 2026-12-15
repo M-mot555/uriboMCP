@@ -22,6 +22,13 @@ CLI の `uribo-mcp refresh`、MCP の `start_refresh`、定期同期のどの経
 ISO 8601 も受け付け、JST に直してから比較します。DB 上で `available=0` になった項目
 （非公開・削除・履修取消）は `get_deadlines` `get_today` `get_unread` `get_course` に出しません。
 
+うりぼーネットの掲示（source `uribo`、source_id `keiji/{type}/{genre}/{seq}`）は、未読一覧だけでなく
+件数のあるジャンルの一覧をすべて読みます（1 回の同期で最大 6 ジャンル。掲示の詳細は開かないので既読にはなりません）。
+`published_at` は「掲載日時」の列、`metadata` は `genre`・`posted_from`・`posted_until` です（既読・未読は入れません）。
+掲示を `available=0` にするのは、件数のある全ジャンルを開けて、どのジャンルも表示件数以上を読めたときだけで、
+対象は `keiji/` の行に限ります。件数が足りなければ同期結果は `complete: false`（status は ok）で何も非公開にしません。
+認証エラーのページ、ジャンル表の無いページ、途中のジャンルの失敗では既存の行を消さず、status は error です。
+
 一覧の `fields` は後方互換のため `"full"` が既定です。必要な基本項目だけに
 絞る場合は `fields="summary"` を明示してください。検索の `include_text` も
 既定は `true`（全文）です。`include_text=false` を指定すると、文書結果は

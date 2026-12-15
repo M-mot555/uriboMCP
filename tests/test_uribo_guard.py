@@ -1,0 +1,388 @@
+"""Uribo-net: URL allow-list, sign-in error handling and notice completeness.
+
+Browsers are fakes; no university page is opened.  Page HTML is synthetic
+and keeps only the structure of the real screens.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import functools
+
+import pytest
+
+from uribo_mcp import live
+from uribo_mcp.auth import CookieVault
+from uribo_mcp.config import load_settings
+from uribo_mcp.db import database
+from uribo_mcp.errors import AuthenticationRequired
+from uribo_mcp.legacy.uribo import UriboPageError
+from uribo_mcp.repository import Repository
+
+HOST = "kym22-web.ofc.kobe-u.ac.jp"
+BASE = f"https://{HOST}"
+DO = f"{BASE}/campusweb/campussquare.do"
+TOP = f"{BASE}/campusweb/"
+KEIJI = f"{DO}?_flowId=KJW0001100-flow"
+KEY = "_cTEST-0000_kTEST-0001"
+
+ALLOWED = [
+    TOP,
+    f"{BASE}/favicon.ico",
+    KEIJI,
+    f"{DO}?_flowId=KHW0001100-flow",
+    f"{DO}?_flowId=JPW0001000-flow",
+    f"{DO}?_flowExecutionKey={KEY}&_eventId=dispKeijiListGenre&keijitype=4&genrecd=3",
+    f"{DO}?_flowExecutionKey={KEY}&_eventId_linkSearch=_eventId_linkSearch&shozokuCode=15"
+    "&gakunen=&kyokanCode=&day=20261221&dispData=all&dispType=koma",
+]
+
+REFUSED = [
+    f"{DO}?_flowExecutionKey={KEY}&_eventId=displayMidoku&keijitype=4&genrecd=4&seqNo=1",
+    f"{DO}?_flowExecutionKey={KEY}&_eventId=confirm&keijitype=4&genrecd=3&seqNo=1",
+    f"{DO}?_flowExecutionKey={KEY}&_eventId=detailRishu&nendo=2026&jikanwariShozokuCd=15"
+    "&jikanwariCd=3X999",
+    f"{DO}?_flowExecutionKey={KEY}&_eventId=syllabus",
+    f"{DO}?_flowId=RSW0001000-flow",
+    f"{DO}?_flowId=SIW0001200-flow",
+    f"{DO}?_flowId=ENW3002000-flow",
+    # Variations around the allowed forms.
+    f"{DO}?_flowId=KJW0001100-flow&_eventId=confirm",
+    f"{DO}?_flowId=KJW0001100-flow&_flowId=RSW0001000-flow",
+    f"{DO}?_eventId=dispKeijiListGenre&keijitype=4&genrecd=3",
+    f"{DO}?_flowExecutionKey={KEY}&_eventId=dispKeijiListGenre&keijitype=4&genrecd=3&seqNo=1",
+    f"{DO}?_flowExecutionKey={KEY}&_eventId_linkSearch=x&_eventId=confirm",
+    f"{DO}?_flowExecutionKey={KEY}&_eventId_getMidoku=1",
+    f"{TOP}?page=logout",
+    f"{BASE}/campusweb/portal.do?page=logout&ssoLogoutPage=/Shibboleth.sso/Logout",
+    f"http://{HOST}/campusweb/",
+    "https://knossos.center.kobe-u.ac.jp/campusweb/",
+]
+
+
+class _Recorder:
+    def __init__(self) -> None:
+        self.opened: list[str] = []
+
+    def get(self, url: str) -> None:
+        self.opened.append(url)
+
+    def execute_script(self, script: str) -> None:
+        pass
+
+
+@pytest.mark.parametrize("url", ALLOWED)
+def test_guarded_get_opens_the_five_read_only_forms(url: str) -> None:
+    driver = _Recorder()
+    live.guarded_get(driver, url)
+    assert driver.opened == [url]
+
+
+@pytest.mark.parametrize("url", REFUSED)
+def test_guarded_get_refuses_other_events_and_flows(url: str) -> None:
+    driver = _Recorder()
+    paced: list[bool] = []
+    with pytest.raises(PermissionError):
+        live.guarded_get(driver, url, before=lambda: paced.append(True))
+    assert driver.opened == [] and paced == []
+
+
+# ------------------------------------------------------------------ fake site
+AUTH_ERROR = """<html><head><title>認証エラー</title>
+<script>function logout(){ location.href = "/Shibboleth.sso/Logout"; }</script></head>
+<body onload="logout();"><center>ログアウトします。</center></body></html>"""
+
+HEADER = (
+    '<div id="system-menu-logout"><a id="portallogout" '
+    'href="portal.do?page=logout&ssoLoginRedirect=true&ssoLogoutPage=/Shibboleth.sso/Logout">'
+    "ログアウト</a></div>"
+)
+TOP_PAGE = f"<html><head><title>ポータル</title></head><body>{HEADER}<p>トップ</p></body></html>"
+
+
+def _genre_row(keijitype: str, genrecd: str, name: str, count: str) -> str:
+    href = (
+        f"campussquare.do?_flowExecutionKey={KEY}&_eventId=dispKeijiListGenre"
+        f"&keijitype={keijitype}&genrecd={genrecd}"
+    )
+    return f'<tr><td>&nbsp;&nbsp;<a href="{href}">{name}</a></td><td align="center"><font>{count}</font></td></tr>'
+
+
+def keiji_top(counts: dict[str, int]) -> str:
+    rows = "".join(
+        _genre_row(*key.split("/"), f"ジャンル{key}", f"{count}件") for key, count in counts.items()
+    )
+    return f"""<html><head><title>掲示板</title></head><body>{HEADER}
+<table border="1" class="normal sp-table-none">
+<tr><th class="keiji-input">ジャンル</th><th class="keiji-input">件数</th></tr>
+<tr><td><a href="campussquare.do?_flowExecutionKey={KEY}&_eventId=displayOshirase">お知らせ掲示板</a></td><td>-</td></tr>
+{rows}
+</table>
+<table border="1" class="normal sp-table-break4"><thead><tr>
+<th>掲載日時</th><th>表題</th><th>返信<br>未読</th><th>ジャンル</th><th>所属</th><th>氏名</th><th>掲示期間</th>
+</tr></thead><tbody></tbody></table>
+</body></html>"""
+
+
+def genre_page(key: str, seqs: list[int]) -> str:
+    keijitype, genrecd = key.split("/")
+    rows = "".join(
+        f"""<tr><td>ジャンル{key}</td><td><a href="campussquare.do?_flowExecutionKey=_cG_kG&_eventId=confirm&keijitype={keijitype}&genrecd={genrecd}&seqNo={seq}">掲示{seq}</a></td>
+<td>-</td><td>2026/12/01から<br>2027/03/31まで</td><td>2026/12/01 10:00:00</td></tr>"""
+        for seq in seqs
+    )
+    return f"""<html><head><title>掲示板</title></head><body>{HEADER}
+<table border="1" class="normal sp-table-break4"><thead><tr>
+<th>ジャンル</th><th>表題</th><th>返信<br>未読</th><th>掲示期間</th><th>掲載日時</th>
+</tr></thead><tbody>{rows}</tbody></table></body></html>"""
+
+
+class FakeSite:
+    """What Uribo-net answers; ``signed_in`` flips when the fake login works."""
+
+    def __init__(
+        self,
+        *,
+        signed_in: bool = True,
+        expired: str = "page",
+        login_works: bool = False,
+        counts: dict[str, int] | None = None,
+        genres: dict[str, str] | None = None,
+    ) -> None:
+        self.signed_in = signed_in
+        self.expired = expired  # page | logout_url | other_host
+        self.login_works = login_works
+        self.counts = counts if counts is not None else {"4/3": 2, "4/4": 1}
+        self.genres = genres if genres is not None else {
+            "4/3": genre_page("4/3", [501, 502]),
+            "4/4": genre_page("4/4", [601]),
+        }
+
+    def answer(self, url: str) -> tuple[str, str]:
+        if url.endswith("/favicon.ico"):
+            return url, ""
+        if not self.signed_in:
+            if self.expired == "logout_url":
+                return f"{BASE}/Shibboleth.sso/Logout", "<html><body></body></html>"
+            if self.expired == "other_host":
+                return "https://knossos.center.kobe-u.ac.jp/auth/realms/x/login", "<html></html>"
+            return url, AUTH_ERROR
+        if url == TOP:
+            return url, TOP_PAGE
+        if url == KEIJI:
+            return url, keiji_top(self.counts)
+        if "dispKeijiListGenre" in url:
+            key = url.split("keijitype=")[1].split("&")[0] + "/" + url.split("genrecd=")[1]
+            return url, self.genres.get(key, AUTH_ERROR)
+        raise AssertionError(f"unexpected URL {url}")
+
+
+class FakeBrowser:
+    def __init__(self, site: FakeSite, events: list[str]) -> None:
+        self.site = site
+        self.events = events
+        self.current_url = "data:,"
+        self.page_source = ""
+        self.opened: list[str] = []
+        self.cookies: list[dict] = []
+        self.closed = False
+
+    def set_page_load_timeout(self, seconds) -> None:
+        pass
+
+    def get(self, url: str) -> None:
+        self.opened.append(url)
+        self.events.append(f"get {url}")
+        self.current_url, self.page_source = self.site.answer(url)
+
+    def execute_script(self, script: str) -> None:
+        pass
+
+    def add_cookie(self, cookie: dict) -> None:
+        self.cookies.append(cookie)
+
+    def get_cookies(self) -> list[dict]:
+        return list(self.cookies)
+
+    def execute_cdp_cmd(self, command: str, params: dict) -> None:
+        assert command == "Network.clearBrowserCookies"
+        self.events.append("clear cookies")
+        self.cookies.clear()
+
+    def delete_all_cookies(self) -> None:
+        self.cookies.clear()
+
+    def quit(self) -> None:
+        self.closed = True
+
+
+@pytest.fixture
+def harness(tmp_path, monkeypatch):
+    settings = load_settings(root=tmp_path)
+    events: list[str] = []
+    sleeps: list[float] = []
+    logins: list[str] = []
+
+    def make(site: FakeSite, *, saved_cookies: bool = True):
+        if saved_cookies:
+            CookieVault(settings.paths.credentials_dir).save(
+                "uribo", [{"name": "JSESSIONID", "value": "v", "domain": HOST}]
+            )
+        browser = FakeBrowser(site, events)
+
+        def fake_login(driver, start_url, expected_host):
+            logins.append(start_url)
+            events.append("login")
+            assert expected_host == HOST
+            if site.login_works:
+                site.signed_in = True
+
+        monkeypatch.setattr(live, "_login_once", fake_login)
+        monkeypatch.setattr(
+            live,
+            "fetch_uribo_pages",
+            functools.partial(
+                live.fetch_uribo_pages, driver_factory=lambda: browser, sleep=sleeps.append
+            ),
+        )
+        return browser
+
+    return settings, make, events, logins, sleeps
+
+
+# ----------------------------------------------------------- sign-in handling
+@pytest.mark.parametrize("expired", ["page", "logout_url", "other_host"])
+def test_auth_error_at_top_clears_cookies_and_logs_in_once(harness, expired) -> None:
+    settings, make, events, logins, _ = harness
+    browser = make(FakeSite(signed_in=False, expired=expired, login_works=False))
+    with pytest.raises(AuthenticationRequired):
+        live.fetch_uribo_pages(settings)
+    assert len(logins) == 1
+    assert events.index("clear cookies") < events.index("login")
+    assert browser.closed
+    assert KEIJI not in browser.opened  # stopped before the notice board
+
+
+def test_login_that_fixes_the_session_continues(harness) -> None:
+    settings, make, events, logins, _ = harness
+    browser = make(FakeSite(signed_in=False, login_works=True))
+    pages = live.fetch_uribo_pages(settings)
+    assert len(logins) == 1
+    assert events.index("clear cookies") < events.index("login")
+    assert set(pages.keiji_genres) == {"4/3", "4/4"} and pages.failures == []
+    assert browser.opened[-3:][0] == KEIJI
+
+
+def test_without_saved_cookies_one_login_only(harness) -> None:
+    settings, make, _, logins, _ = harness
+    make(FakeSite(signed_in=False, expired="other_host"), saved_cookies=False)
+    with pytest.raises(AuthenticationRequired):
+        live.fetch_uribo_pages(settings)
+    assert len(logins) == 1
+
+
+def test_valid_cookies_need_no_login_and_requests_are_paced(harness) -> None:
+    settings, make, _, logins, sleeps = harness
+    browser = make(FakeSite())
+    pages = live.fetch_uribo_pages(settings)
+    assert logins == []
+    # favicon (cookie injection), top, notice board, two genres.
+    assert len(browser.opened) == 5 and pages.requests == 4
+    assert sleeps == [settings.sync.request_interval_seconds] * 3
+    assert all("_eventId=confirm" not in url for url in browser.opened)
+
+
+def test_notice_board_sign_in_error_is_a_page_error(harness) -> None:
+    settings, make, _, logins, _ = harness
+    site = FakeSite()
+    browser = make(site)
+    original = site.answer
+    site.answer = lambda url: (url, AUTH_ERROR) if url == KEIJI else original(url)
+    with pytest.raises(UriboPageError):
+        live.fetch_uribo_pages(settings)
+    assert logins == [] and browser.closed
+
+
+def test_genre_pages_are_capped(harness) -> None:
+    settings, make, _, _, _ = harness
+    counts = {f"4/{n}": 1 for n in range(1, 9)}
+    browser = make(FakeSite(counts=counts, genres={k: genre_page(k, [1]) for k in counts}))
+    pages = live.fetch_uribo_pages(settings)
+    assert len(pages.keiji_genres) == live.MAX_KEIJI_GENRE_PAGES
+    assert sum("dispKeijiListGenre" in url for url in browser.opened) == 6
+
+
+# --------------------------------------------------------- sync completeness
+def _seed(settings, rows: list[tuple[str, str]]) -> None:
+    with database(settings.paths.db_path) as conn:
+        repository = Repository(conn)
+        for source_id, category in rows:
+            repository.upsert_item(
+                {"source": "uribo", "source_id": source_id, "category": category, "title": source_id}
+            )
+
+
+def _available(settings) -> dict[str, int]:
+    with database(settings.paths.db_path) as conn:
+        return {
+            row["source_id"]: row["available"]
+            for row in conn.execute("SELECT source_id, available FROM items WHERE source='uribo'")
+        }
+
+
+def _no_interval(settings):
+    return dataclasses.replace(
+        settings, sync=dataclasses.replace(settings.sync, request_interval_seconds=0)
+    )
+
+
+def test_complete_read_hides_only_missing_keiji_rows(harness) -> None:
+    from uribo_mcp.sync import _sync_uribo
+
+    settings, make, _, _, _ = harness
+    _seed(settings, [("keiji/4/3/400", "announcement"), ("kyuko/20261214/1/3X999", "class_change")])
+    make(FakeSite())
+    result = _sync_uribo(settings)
+    assert result["complete"] is True and result["unavailable"] == 1
+    assert _available(settings) == {
+        "keiji/4/3/400": 0,
+        "kyuko/20261214/1/3X999": 1,
+        "keiji/4/3/501": 1,
+        "keiji/4/3/502": 1,
+        "keiji/4/4/601": 1,
+    }
+
+
+def test_short_genre_skips_mark_missing(harness) -> None:
+    from uribo_mcp.sync import _sync_uribo
+
+    settings, make, _, _, _ = harness
+    _seed(settings, [("keiji/4/3/400", "announcement")])
+    # The start screen says 3 notices in 4/3, the list shows 2.
+    make(FakeSite(counts={"4/3": 3, "4/4": 1}))
+    result = _sync_uribo(settings)
+    assert result["complete"] is False and result["unavailable"] == 0
+    assert result["shortfalls"] == ["4/3: read 2 of 3"]
+    assert _available(settings)["keiji/4/3/400"] == 1
+    assert _available(settings)["keiji/4/3/501"] == 1
+
+
+def test_failed_genre_keeps_rows_and_reports_error(harness) -> None:
+    from uribo_mcp.sync import _sync_uribo
+
+    settings, make, _, _, _ = harness
+    _seed(settings, [("keiji/4/3/400", "announcement")])
+    make(FakeSite(genres={"4/3": genre_page("4/3", [501, 502]), "4/4": AUTH_ERROR}))
+    with pytest.raises(UriboPageError, match="4/4"):
+        _sync_uribo(settings)
+    available = _available(settings)
+    assert available["keiji/4/3/400"] == 1 and available["keiji/4/3/501"] == 1
+
+
+def test_sync_status_is_ok_when_only_counts_fall_short(harness) -> None:
+    from uribo_mcp.sync import synchronize
+
+    settings, make, _, _, _ = harness
+    make(FakeSite(counts={"4/3": 3, "4/4": 1}))
+    results = synchronize(_no_interval(settings), scope="uribo")
+    assert results["uribo"]["status"] == "ok" and results["uribo"]["complete"] is False
