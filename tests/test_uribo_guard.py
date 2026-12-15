@@ -433,3 +433,16 @@ def test_sync_status_is_ok_when_only_counts_fall_short(harness) -> None:
     make(FakeSite(counts={"4/3": 3, "4/4": 1}))
     results = synchronize(_no_interval(settings), scope="uribo")
     assert results["uribo"]["status"] == "ok" and results["uribo"]["complete"] is False
+
+
+def test_genre_table_without_genre_links_is_not_complete(harness) -> None:
+    """A genre table that lists no genre must not hide the stored notices (RW3 S1)."""
+    from uribo_mcp.sync import _sync_uribo
+
+    settings, make, _, _, _ = harness
+    _seed(settings, [(f"keiji/4/3/{n}", "announcement") for n in (1, 2, 3)])
+    make(FakeSite(counts={}, genres={}))  # headings 「ジャンル」「件数」 and no genre link
+    result = _sync_uribo(settings)
+    assert result["complete"] is False and result["unavailable"] == 0
+    assert result["shortfalls"] == ["keiji: no genre link was read from the genre table"]
+    assert set(_available(settings).values()) == {1}

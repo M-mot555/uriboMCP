@@ -233,6 +233,9 @@ class KeijiSnapshot:
     shortfalls: list[str] = field(default_factory=list)
 
 
+NO_GENRE_LINKS = "keiji: no genre link was read from the genre table"
+
+
 def genres_to_open(genres: list[KeijiGenre]) -> list[KeijiGenre]:
     """Genres whose list must be read: a count of 1 or more, or an unreadable count."""
     return [genre for genre in genres if genre.count is None or genre.count > 0]
@@ -243,12 +246,17 @@ def collect_keiji(top_html: str, genre_pages: dict[str, str]) -> KeijiSnapshot:
 
     ``complete`` is true only when every genre with notices was read and each
     yielded at least the count the start screen showed; only then may rows
-    that were not seen be marked unavailable.
+    that were not seen be marked unavailable.  A genre table with no genre
+    link at all is not a complete read: the links may have changed shape, and
+    reading that as "no notices" would hide every stored row.
     """
     genres = parse_genre_list(top_html)
     snapshot = KeijiSnapshot()
     by_id: dict[str, dict] = {}
     complete = True
+    if not genres:
+        complete = False
+        snapshot.shortfalls.append(NO_GENRE_LINKS)
     for genre in genres_to_open(genres):
         html = genre_pages.get(genre.key)
         if html is None:
