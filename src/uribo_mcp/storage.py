@@ -9,21 +9,29 @@ Course material is never deleted automatically.  The only cache files that go ar
 *orphans* (no ``attachments.local_path`` points at them) whose bytes are identical to
 a file that is still referenced.  Files are never merged by linking: the course
 client rewrites an existing path in place, which would change every linked name.
+
+``storage archive --before YYYY{H1|H2} --to DIR`` *moves* (not deletes) the material of
+old courses that are no longer synced to another folder, and ``storage restore --from DIR``
+brings it back.  What was moved is recorded only in ``DIR/archive-manifest.json``: the next
+sync rewrites ``attachments.metadata_json`` wholesale, so nothing is kept there.
 """
 
 from __future__ import annotations
 
 import filecmp
 import hashlib
+import json
 import os
 import re
+import shutil
 import sqlite3
+import unicodedata
 from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from filelock import FileLock, Timeout
@@ -41,6 +49,24 @@ ROTATED_LOG_NAMES = ("scheduler.log",)
 ROTATED_LOG_SUFFIX = ".out"
 JOB_LOG_NAME = re.compile(r"[0-9a-f]{32}\.log")
 HASH_CHUNK = 1024 * 1024
+
+MANIFEST_NAME = "archive-manifest.json"
+MANIFEST_VERSION = 1
+ARCHIVE_FILES_DIR = "files"
+CUTOFF_PATTERN = re.compile(r"([0-9]{4})(H[12])")
+# Which half of the year a term belongs to (design H2).  Anything else has no half.
+HALF_BY_TERM = {
+    "前期": 1,
+    "第1クォーター": 1,
+    "第2クォーター": 1,
+    "1Q": 1,
+    "2Q": 1,
+    "後期": 2,
+    "第3クォーター": 2,
+    "第4クォーター": 2,
+    "3Q": 2,
+    "4Q": 2,
+}
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -402,6 +428,21 @@ def _delete_identical_orphan(scan: CacheScan, orphan: CacheFile, twin: CacheFile
     return None
 
 
+def _acquire_sync_lock(settings: Settings) -> FileLock | None:
+    """Take ``sync.lock`` without waiting; ``None`` when a sync (or another command) owns it."""
+    lock = FileLock(str(settings.paths.lock_path))
+    settings.paths.lock_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        lock.acquire(timeout=0)
+    except Timeout:
+        return None
+    return lock
+
+
+def _lock_refusal(settings: Settings) -> str:
+    return f"a sync is running ({settings.paths.lock_path}); nothing was changed"
+
+
 def prune(
     settings: Settings,
     *,
@@ -421,16 +462,13 @@ def prune(
         orphans = logs = history = True
     lock: FileLock | None = None
     if apply:
-        lock = FileLock(str(settings.paths.lock_path))
-        try:
-            settings.paths.lock_path.parent.mkdir(parents=True, exist_ok=True)
-            lock.acquire(timeout=0)
-        except Timeout:
+        lock = _acquire_sync_lock(settings)
+        if lock is None:
             return (
                 {
                     "apply": True,
                     "refused": True,
-                    "reason": f"a sync is running ({settings.paths.lock_path}); nothing was changed",
+                    "reason": _lock_refusal(settings),
                     "actions": [],
                     "db_before": None,
                     "db_after": None,
@@ -544,4 +582,608 @@ def _prune_locked(
     return payload, (EXIT_FAILED if failed else EXIT_OK)
 
 
-__all__ = ["prune", "scan_cache", "storage_report"]
+# --- `storage archive` / `storage restore` -------------------------------------------------------
+
+
+def _term_rank(academic_year: int | None, term: str | None) -> int | None:
+    """Position of a term on a timeline of halves, or ``None`` when it cannot be placed.
+
+    前期 and the first/second quarter are the first half (H1), 後期 and the third/fourth
+    quarter the second (H2); anything else (通年, 集中, ...) has no place (design H2).
+    """
+    if academic_year is None or not term:
+        return None
+    half = HALF_BY_TERM.get("".join(unicodedata.normalize("NFKC", term).split()))
+    if half is None:
+        return None
+    return academic_year * 2 + half - 1
+
+
+def _refusal(action: str, apply: bool, reason: str, **extra: Any) -> tuple[dict[str, Any], int]:
+    payload: dict[str, Any] = {
+        "action": action,
+        "apply": apply,
+        "refused": True,
+        "reason": reason,
+        "cutoff": None,
+        "dir": None,
+        "courses": [],
+        "files": 0,
+        "bytes": 0,
+        "moved": 0,
+        "failed": [],
+    }
+    payload.update(extra)
+    return payload, EXIT_REFUSED
+
+
+def _is_inside(path: Path, root: Path) -> bool:
+    return root in path.parents
+
+
+def _relative_parts(text: Any) -> tuple[str, ...] | None:
+    """A manifest path as parts, or ``None`` unless it is a plain relative path with no ``..``."""
+    if not isinstance(text, str) or not text:
+        return None
+    pure = PurePosixPath(text)
+    if pure.is_absolute() or any(part in ("", ".", "..") for part in pure.parts) or ":" in text:
+        return None
+    return pure.parts
+
+
+def _copy_file(source: Path, destination: Path) -> None:
+    """Copy through a ``.part`` name so a half-written file never has the final name."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    partial = destination.with_name(destination.name + ".part")
+    try:
+        shutil.copyfile(source, partial)
+        try:
+            shutil.copystat(source, partial)
+        except OSError:
+            pass  # a drive that cannot keep timestamps is still a good copy
+        os.replace(partial, destination)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
+
+
+def _prune_empty_dirs(start: Path, stop: Path) -> None:
+    """Remove ``start`` and its parents while they are empty, never ``stop`` or above."""
+    current = start
+    while current != stop and stop in current.parents:
+        try:
+            current.rmdir()
+        except OSError:
+            return
+        current = current.parent
+
+
+def _discard(path: Path, stop: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        return
+    _prune_empty_dirs(path.parent, stop)
+
+
+def _load_manifest(directory: Path) -> dict[str, Any]:
+    """The archive's record file, or an empty one; ``ValueError`` when it cannot be trusted."""
+    path = directory / MANIFEST_NAME
+    if not path.exists():
+        return {"version": MANIFEST_VERSION, "entries": {}}
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{path} cannot be read: {exc}") from exc
+    if (
+        not isinstance(manifest, dict)
+        or manifest.get("version") != MANIFEST_VERSION
+        or not isinstance(manifest.get("entries"), dict)
+    ):
+        raise ValueError(f"{path} is not an archive manifest this version understands")
+    return manifest
+
+
+def _write_manifest(directory: Path, manifest: dict[str, Any]) -> None:
+    """Replace the record file in one step so a crash leaves the old or the new, never half."""
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / MANIFEST_NAME
+    partial = path.with_name(path.name + ".part")
+    try:
+        partial.write_text(json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+        os.replace(partial, path)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
+
+
+def _entry_order(item: tuple[str, Any]) -> tuple[int, str]:
+    key = item[0]
+    return (int(key), key) if key.isdigit() else (1 << 62, key)
+
+
+@dataclass
+class _Candidate:
+    attachment_id: int
+    course_id: int
+    stored_path: str  # exactly what attachments.local_path holds
+    source: Path
+    rel: str  # POSIX path below the cache directory
+    size: int
+
+
+@dataclass
+class _ArchivePlan:
+    candidates: list[_Candidate] = field(default_factory=list)
+    courses: dict[int, dict[str, Any]] = field(default_factory=dict)
+    excluded: dict[str, int] = field(default_factory=dict)
+    failed: list[dict[str, Any]] = field(default_factory=list)
+
+
+def _plan_archive(cache_root: Path, conn: sqlite3.Connection | None, cutoff_rank: int) -> _ArchivePlan:
+    """Cache files of unavailable courses whose term lies strictly before the cutoff."""
+    plan = _ArchivePlan()
+    if conn is None:
+        return plan
+    courses = {
+        int(row["id"]): row
+        for row in conn.execute("SELECT id, course_name, idnumber, academic_year, term, available FROM courses")
+    }
+    attachments = conn.execute(
+        "SELECT id, course_id, local_path FROM attachments "
+        "WHERE local_path IS NOT NULL AND local_path != '' ORDER BY id"
+    ).fetchall()
+
+    resolved: dict[int, Path] = {}
+    users: dict[str, int] = defaultdict(int)
+    for row in attachments:
+        try:
+            path = Path(row["local_path"]).resolve()
+        except (OSError, ValueError):
+            continue
+        resolved[int(row["id"])] = path
+        users[str(path)] += 1
+
+    excluded_courses: dict[str, set[int]] = defaultdict(set)
+    for row in attachments:
+        attachment_id = int(row["id"])
+        course = courses.get(int(row["course_id"])) if row["course_id"] is not None else None
+        path = resolved.get(attachment_id)
+        if course is None or path is None or not _is_inside(path, cache_root):
+            continue
+        try:
+            if Path(row["local_path"]).is_symlink() or not path.is_file():
+                continue
+            size = path.stat().st_size
+        except OSError:
+            continue
+
+        course_id = int(course["id"])
+        term = effective_term(course)
+        if course["available"] != 0:
+            excluded_courses["available"].add(course_id)
+            continue
+        rank = _term_rank(term.academic_year, term.term)
+        if rank is None:
+            excluded_courses["term_unknown"].add(course_id)
+            continue
+        if rank >= cutoff_rank:
+            excluded_courses["not_older"].add(course_id)
+            continue
+        if users[str(path)] > 1:
+            plan.failed.append(
+                {
+                    "kind": "shared_file",
+                    "attachment_id": attachment_id,
+                    "path": str(path),
+                    "error": "several attachments use this file; left in place",
+                }
+            )
+            continue
+
+        plan.candidates.append(
+            _Candidate(
+                attachment_id=attachment_id,
+                course_id=course_id,
+                stored_path=row["local_path"],
+                source=path,
+                rel=path.relative_to(cache_root).as_posix(),
+                size=size,
+            )
+        )
+        slot = plan.courses.setdefault(
+            course_id,
+            {
+                "course_id": course_id,
+                "course_name": course["course_name"],
+                **term.to_dict(),
+                "files": 0,
+                "bytes": 0,
+            },
+        )
+        slot["files"] += 1
+        slot["bytes"] += size
+    plan.excluded = {reason: len(ids) for reason, ids in sorted(excluded_courses.items())}
+    return plan
+
+
+def _undo_archive(
+    conn: sqlite3.Connection,
+    candidate: _Candidate,
+    destination: Path,
+    destination_dir: Path,
+    manifest: dict[str, Any],
+    *,
+    database_changed: bool,
+) -> None:
+    """Put one half-finished move back the way it was (the original file was never removed)."""
+    if database_changed:
+        try:
+            conn.execute(
+                "UPDATE attachments SET local_path=? WHERE id=? AND local_path=?",
+                (candidate.stored_path, candidate.attachment_id, str(destination)),
+            )
+            conn.commit()
+        except sqlite3.Error:
+            pass
+    manifest["entries"].pop(str(candidate.attachment_id), None)
+    try:
+        _write_manifest(destination_dir, manifest)
+    except OSError:
+        pass
+    _discard(destination, destination_dir)
+
+
+def _archive_one(
+    conn: sqlite3.Connection,
+    candidate: _Candidate,
+    destination_dir: Path,
+    manifest: dict[str, Any],
+    now: datetime,
+) -> str | None:
+    """Copy -> verify sha256 -> record -> point the row at the copy -> delete the original.
+
+    Returns an error text (the original is then still where it was) or ``None``.
+    """
+    key = str(candidate.attachment_id)
+    if key in manifest["entries"]:
+        return "this attachment already has an entry in the archive manifest; left in place"
+    destination = destination_dir / ARCHIVE_FILES_DIR / key / candidate.source.name
+    try:
+        expected = _sha256(candidate.source)
+        _copy_file(candidate.source, destination)
+        if _sha256(destination) != expected:
+            _discard(destination, destination_dir)
+            return "sha256 of the copy does not match the original; the original was kept"
+    except OSError as exc:
+        _discard(destination, destination_dir)
+        return f"{type(exc).__name__}: {exc}"
+
+    manifest["entries"][key] = {
+        "attachment_id": candidate.attachment_id,
+        "course_id": candidate.course_id,
+        "original_rel": candidate.rel,
+        "original_path": str(candidate.source),
+        "archived_rel": destination.relative_to(destination_dir).as_posix(),
+        "sha256": expected,
+        "size_bytes": candidate.size,
+        "archived_at": now.isoformat(),
+    }
+    try:
+        _write_manifest(destination_dir, manifest)
+    except OSError as exc:
+        _undo_archive(conn, candidate, destination, destination_dir, manifest, database_changed=False)
+        return f"the manifest could not be written ({type(exc).__name__}: {exc}); the original was kept"
+
+    try:
+        changed = conn.execute(
+            "UPDATE attachments SET local_path=? WHERE id=? AND local_path=?",
+            (str(destination), candidate.attachment_id, candidate.stored_path),
+        ).rowcount
+        conn.commit()
+    except sqlite3.Error as exc:
+        _undo_archive(conn, candidate, destination, destination_dir, manifest, database_changed=False)
+        return f"{type(exc).__name__}: {exc}"
+    if changed != 1:
+        _undo_archive(conn, candidate, destination, destination_dir, manifest, database_changed=False)
+        return "the attachment's local_path changed while archiving; the original was kept"
+
+    try:
+        candidate.source.unlink()
+    except OSError as exc:
+        _undo_archive(conn, candidate, destination, destination_dir, manifest, database_changed=True)
+        return f"the original could not be removed ({type(exc).__name__}: {exc}); it was kept"
+    return None
+
+
+def archive(
+    settings: Settings,
+    *,
+    before: str,
+    to: Path,
+    apply: bool = False,
+    now: datetime | None = None,
+) -> tuple[dict[str, Any], int]:
+    """Move the cache files of old, no-longer-synced courses to ``to`` (design D14).
+
+    A course qualifies when it has ``available = 0`` and its ``effective_term`` is strictly
+    before ``before`` (``YYYYH1`` / ``YYYYH2``); a course whose term is unknown never does.
+    Without ``apply`` only the plan is printed.  Returns ``(json, exit code)``.
+    """
+    now = now or datetime.now(UTC)
+    match = CUTOFF_PATTERN.fullmatch(str(before).strip().upper())
+    if match is None:
+        return _refusal("archive", apply, f"--before must look like 2025H2 (YYYYH1 or YYYYH2), not {before!r}")
+    cutoff = f"{match.group(1)}{match.group(2)}"
+    cutoff_rank = int(match.group(1)) * 2 + int(match.group(2)[1]) - 1
+
+    cache_root = settings.paths.cache_dir.resolve()
+    destination_dir = Path(to).expanduser()
+    resolved_dir = destination_dir.resolve()
+    where = {"cutoff": cutoff, "dir": str(destination_dir)}
+    if resolved_dir == cache_root or _is_inside(resolved_dir, cache_root):
+        return _refusal("archive", apply, "DIR must be outside the cache folder; nothing was changed", **where)
+    if destination_dir.exists() and not destination_dir.is_dir():
+        return _refusal("archive", apply, f"{destination_dir} is not a folder; nothing was changed", **where)
+
+    lock: FileLock | None = None
+    if apply:
+        lock = _acquire_sync_lock(settings)
+        if lock is None:
+            return _refusal("archive", apply, _lock_refusal(settings), **where)
+    try:
+        return _archive_locked(settings, cache_root, destination_dir, cutoff, cutoff_rank, apply, now)
+    finally:
+        if lock is not None:
+            lock.release()
+
+
+def _archive_locked(
+    settings: Settings,
+    cache_root: Path,
+    destination_dir: Path,
+    cutoff: str,
+    cutoff_rank: int,
+    apply: bool,
+    now: datetime,
+) -> tuple[dict[str, Any], int]:
+    db_path = settings.paths.db_path
+    where = {"cutoff": cutoff, "dir": str(destination_dir)}
+    manifest: dict[str, Any] | None = None
+    if apply:
+        try:
+            manifest = _load_manifest(destination_dir)
+        except ValueError as exc:
+            return _refusal("archive", apply, f"{exc}; nothing was changed", **where)
+
+    moved = 0
+    failed: list[dict[str, Any]] = []
+    context = database(db_path) if apply and db_path.is_file() else _read_db(db_path)
+    with context as conn:
+        plan = _plan_archive(cache_root, conn, cutoff_rank)
+        failed.extend(plan.failed)
+        if apply and conn is not None and manifest is not None:
+            for candidate in plan.candidates:
+                error = _archive_one(conn, candidate, destination_dir, manifest, now)
+                if error is None:
+                    moved += 1
+                else:
+                    failed.append(
+                        {
+                            "kind": "archive",
+                            "attachment_id": candidate.attachment_id,
+                            "path": str(candidate.source),
+                            "error": error,
+                        }
+                    )
+
+    payload = {
+        "action": "archive",
+        "apply": apply,
+        **where,
+        "courses": [plan.courses[course_id] for course_id in sorted(plan.courses)],
+        "files": len(plan.candidates),
+        "bytes": sum(candidate.size for candidate in plan.candidates),
+        "moved": moved,
+        "excluded_courses": plan.excluded,
+        "failed": failed,
+    }
+    return payload, (EXIT_FAILED if failed else EXIT_OK)
+
+
+@dataclass
+class _Entry:
+    attachment_id: int
+    course_id: int | None
+    archived: Path
+    target: Path
+    sha256: str
+    size: int
+
+
+def _parse_entry(
+    key: str, raw: Any, source_dir: Path, cache_root: Path
+) -> tuple[_Entry | None, str | None]:
+    """One manifest entry as paths inside the two folders it may touch, or why it is unusable."""
+    if not isinstance(raw, dict) or not key.isdigit():
+        return None, "malformed manifest entry"
+    archived_parts = _relative_parts(raw.get("archived_rel"))
+    original_parts = _relative_parts(raw.get("original_rel"))
+    digest = raw.get("sha256")
+    if archived_parts is None or original_parts is None or not isinstance(digest, str) or not digest:
+        return None, "malformed manifest entry"
+    archived = source_dir.joinpath(*archived_parts)
+    target = cache_root.joinpath(*original_parts)
+    try:
+        if not _is_inside(archived.resolve(), source_dir.resolve()):
+            return None, "archived path leaves the archive folder"
+        if not _is_inside(target.resolve(), cache_root):
+            return None, "original path leaves the cache folder"
+    except (OSError, ValueError):
+        return None, "unreadable path in manifest entry"
+    course_id = raw.get("course_id")
+    size = raw.get("size_bytes")
+    return (
+        _Entry(
+            attachment_id=int(key),
+            course_id=course_id if isinstance(course_id, int) else None,
+            archived=archived,
+            target=target,
+            sha256=digest,
+            size=size if isinstance(size, int) else 0,
+        ),
+        None,
+    )
+
+
+def _restore_one(
+    conn: sqlite3.Connection,
+    entry: _Entry,
+    source_dir: Path,
+    cache_root: Path,
+    manifest: dict[str, Any],
+) -> tuple[bool, str | None]:
+    """Verify the archived copy -> copy it back -> point the row at it -> drop the archive copy.
+
+    Returns ``(restored, error)``; with an error before the row is changed nothing was altered.
+    """
+    created = False
+    try:
+        if entry.archived.is_symlink() or not entry.archived.is_file():
+            return False, "the archived copy is missing"
+        if _sha256(entry.archived) != entry.sha256:
+            return False, "the archived copy does not match its recorded sha256; nothing was changed"
+        if entry.target.exists() or entry.target.is_symlink():
+            if entry.target.is_symlink() or not entry.target.is_file() or _sha256(entry.target) != entry.sha256:
+                return False, "a different file already exists at the original path; nothing was changed"
+        else:
+            _copy_file(entry.archived, entry.target)
+            created = True
+            if _sha256(entry.target) != entry.sha256:
+                _discard(entry.target, cache_root)
+                return False, "sha256 of the restored copy does not match; the archived copy was kept"
+    except OSError as exc:
+        if created:
+            _discard(entry.target, cache_root)
+        return False, f"{type(exc).__name__}: {exc}"
+
+    try:
+        changed = conn.execute(
+            "UPDATE attachments SET local_path=? WHERE id=?", (str(entry.target), entry.attachment_id)
+        ).rowcount
+        conn.commit()
+    except sqlite3.Error as exc:
+        if created:
+            _discard(entry.target, cache_root)
+        return False, f"{type(exc).__name__}: {exc}"
+    if changed != 1:
+        if created:
+            _discard(entry.target, cache_root)
+        return False, "the attachment row no longer exists; the archived copy was kept"
+
+    try:
+        entry.archived.unlink()
+    except OSError as exc:
+        return True, f"restored, but the archived copy could not be removed ({type(exc).__name__}: {exc})"
+    _prune_empty_dirs(entry.archived.parent, source_dir)
+    manifest["entries"].pop(str(entry.attachment_id), None)
+    try:
+        _write_manifest(source_dir, manifest)
+    except OSError as exc:
+        return True, f"restored, but the manifest could not be updated ({type(exc).__name__}: {exc})"
+    return True, None
+
+
+def restore(
+    settings: Settings,
+    *,
+    source: Path,
+    apply: bool = False,
+) -> tuple[dict[str, Any], int]:
+    """Bring everything listed in ``source``'s ``archive-manifest.json`` back to its original path."""
+    source_dir = Path(source).expanduser()
+    where = {"dir": str(source_dir)}
+    if not (source_dir / MANIFEST_NAME).is_file():
+        return _refusal("restore", apply, f"there is no {MANIFEST_NAME} in {source_dir}; nothing was changed", **where)
+    try:
+        manifest = _load_manifest(source_dir)
+    except ValueError as exc:
+        return _refusal("restore", apply, f"{exc}; nothing was changed", **where)
+
+    lock: FileLock | None = None
+    if apply:
+        lock = _acquire_sync_lock(settings)
+        if lock is None:
+            return _refusal("restore", apply, _lock_refusal(settings), **where)
+    try:
+        return _restore_locked(settings, source_dir, manifest, apply)
+    finally:
+        if lock is not None:
+            lock.release()
+
+
+def _restore_locked(
+    settings: Settings, source_dir: Path, manifest: dict[str, Any], apply: bool
+) -> tuple[dict[str, Any], int]:
+    db_path = settings.paths.db_path
+    cache_root = settings.paths.cache_dir.resolve()
+    failed: list[dict[str, Any]] = []
+    entries: list[_Entry] = []
+    for key, raw in sorted(manifest["entries"].items(), key=_entry_order):
+        entry, problem = _parse_entry(key, raw, source_dir, cache_root)
+        if entry is None:
+            failed.append({"kind": "restore", "attachment_id": int(key) if key.isdigit() else None, "error": problem})
+            continue
+        if not apply and (entry.archived.is_symlink() or not entry.archived.is_file()):
+            failed.append(
+                {"kind": "restore", "attachment_id": entry.attachment_id, "path": str(entry.archived),
+                 "error": "the archived copy is missing"}
+            )
+            continue
+        entries.append(entry)
+
+    moved = 0
+    context = database(db_path) if apply and db_path.is_file() else _read_db(db_path)
+    with context as conn:
+        names: dict[int, Any] = {}
+        if conn is not None:
+            names = {int(r["id"]): r["course_name"] for r in conn.execute("SELECT id, course_name FROM courses")}
+        if apply:
+            if conn is None:
+                failed.extend(
+                    {"kind": "restore", "attachment_id": e.attachment_id, "error": "there is no database"}
+                    for e in entries
+                )
+            else:
+                for entry in entries:
+                    restored, error = _restore_one(conn, entry, source_dir, cache_root, manifest)
+                    moved += int(restored)
+                    if error is not None:
+                        failed.append(
+                            {"kind": "restore", "attachment_id": entry.attachment_id,
+                             "path": str(entry.target), "error": error}
+                        )
+
+    courses: dict[int | None, dict[str, Any]] = {}
+    for entry in entries:
+        slot = courses.setdefault(
+            entry.course_id,
+            {"course_id": entry.course_id, "course_name": names.get(entry.course_id), "files": 0, "bytes": 0},
+        )
+        slot["files"] += 1
+        slot["bytes"] += entry.size
+    payload = {
+        "action": "restore",
+        "apply": apply,
+        "cutoff": None,
+        "dir": str(source_dir),
+        "courses": sorted(courses.values(), key=lambda row: (row["course_id"] is None, row["course_id"] or 0)),
+        "files": len(entries),
+        "bytes": sum(entry.size for entry in entries),
+        "moved": moved,
+        "failed": failed,
+    }
+    return payload, (EXIT_FAILED if failed else EXIT_OK)
+
+
+__all__ = ["archive", "prune", "restore", "scan_cache", "storage_report"]

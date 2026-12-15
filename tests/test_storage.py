@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -496,3 +497,423 @@ def test_choosing_only_vacuum_leaves_files_and_rows_alone(settings):
 def test_storage_never_links_files():
     source = Path(storage.__file__).read_text(encoding="utf-8")
     assert "os.link" not in source and "hardlink" not in source
+
+
+# --- archive / restore ---------------------------------------------------------------------------
+
+BEFORE = "2025H2"  # moves everything up to and including 2025 前期
+
+
+@pytest.fixture
+def archive_dir(tmp_path):
+    return tmp_path / "archive"
+
+
+def set_available(settings, course_id, available):
+    with database(settings.paths.db_path) as conn:
+        conn.execute("UPDATE courses SET available=? WHERE id=?", (available, course_id))
+        conn.commit()
+
+
+def add_old_course(settings, idnumber="x-old", name="Old course", *, year=2024, term="前期", available=0):
+    course = add_course(settings, idnumber, name, academic_year=year, term=term)
+    set_available(settings, course, available)
+    return course
+
+
+def add_text(settings, attachment_id, text):
+    with database(settings.paths.db_path) as conn:
+        conn.execute(
+            "INSERT INTO document_pages(attachment_id, page_number, text, extraction_method, char_count) "
+            "VALUES (?, 1, ?, 'native', ?)",
+            (attachment_id, text, len(text)),
+        )
+        conn.commit()
+
+
+def local_path(settings, attachment_id):
+    return rows(settings, "attachments", f"id={attachment_id}")[0]["local_path"]
+
+
+def read_text(settings, attachment_id):
+    from uribo_mcp.repository import Repository
+
+    with database(settings.paths.db_path, readonly=True) as conn:
+        pages = Repository(conn).read_document(attachment_id)["pages"]
+    return "".join(page["text"] for page in pages)
+
+
+def archived_course_ids(payload):
+    return {row["course_id"] for row in payload["courses"]}
+
+
+def cache_snapshot(settings):
+    return {str(p): (p.stat().st_mtime_ns, p.stat().st_size) for p in settings.paths.cache_dir.rglob("*") if p.is_file()}
+
+
+def test_archive_without_apply_shows_the_plan_and_changes_nothing(settings, archive_dir):
+    course = add_old_course(settings)
+    add_file(settings, course, 1, "slides.pdf", b"S" * 40)
+    add_file(settings, course, 2, "notes.txt", b"N" * 10)
+    before = snapshot(settings)
+    cache_before = cache_snapshot(settings)
+
+    payload, code = storage.archive(settings, before=BEFORE, to=archive_dir, now=NOW)
+
+    assert code == 0 and payload["apply"] is False and payload["cutoff"] == BEFORE
+    assert (payload["files"], payload["bytes"], payload["moved"], payload["failed"]) == (2, 50, 0, [])
+    (row,) = payload["courses"]
+    assert (row["course_id"], row["course_name"], row["files"], row["bytes"]) == (course, "Old course", 2, 50)
+    assert (row["academic_year"], row["term"], row["term_estimated"]) == (2024, "前期", False)
+    assert snapshot(settings) == before
+    assert cache_snapshot(settings) == cache_before
+    assert not archive_dir.exists()  # not even the folder is made
+
+
+def test_archive_cli_without_apply_prints_the_plan_and_changes_nothing(settings, archive_dir, capsys, tmp_path):
+    course = add_old_course(settings)
+    add_file(settings, course, 1, "slides.pdf", b"S" * 40)
+    before = snapshot(settings)
+    config = tmp_path / "config.toml"
+    base = ["--config", str(config), "--root", str(tmp_path), "storage"]
+
+    assert cli.main([*base, "archive", "--before", BEFORE, "--to", str(archive_dir)]) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["apply"] is False and payload["files"] == 1 and payload["moved"] == 0
+    assert snapshot(settings) == before and not archive_dir.exists()
+
+    assert cli.main([*base, "restore", "--from", str(archive_dir)]) == 2  # nothing there to restore
+    assert "archive-manifest.json" in json.loads(capsys.readouterr().out)["reason"]
+
+
+def test_archive_leaves_courses_that_are_still_available(settings, archive_dir):
+    live = add_old_course(settings, "x-live", "Live", available=1)
+    old = add_old_course(settings, "x-gone", "Gone", available=0)
+    kept = add_file(settings, live, 1, "live.pdf", b"live")
+    moved = add_file(settings, old, 2, "gone.pdf", b"gone")
+
+    payload, code = storage.archive(settings, before=BEFORE, to=archive_dir, apply=True, now=NOW)
+
+    assert code == 0 and archived_course_ids(payload) == {old}
+    assert kept.exists() and not moved.exists()
+    assert local_path(settings, 1) == str(kept)
+    assert payload["excluded_courses"] == {"available": 1}
+
+
+@pytest.mark.parametrize(
+    ("year", "term", "archived"),
+    [
+        (2024, "後期", True),
+        (2025, "前期", True),
+        (2025, "第1クォーター", True),
+        (2025, "第２クォーター", True),  # full-width digit
+        (2025, "後期", False),  # the cut-off term itself is kept: "before" is strict
+        (2025, "第3クォーター", False),
+        (2025, "第4クォーター", False),
+        (2026, "前期", False),  # newer than the cut-off
+        (2024, "通年", False),  # no half: unknown
+        (2024, "集中", False),
+        (2024, None, False),
+        (None, "前期", False),
+    ],
+)
+def test_archive_picks_only_terms_strictly_before_the_cutoff(settings, archive_dir, year, term, archived):
+    course = add_old_course(settings, "x-case", "Case", year=year, term=term)
+    add_file(settings, course, 1, "a.pdf", b"payload")
+
+    payload, _code = storage.archive(settings, before=BEFORE, to=archive_dir, now=NOW)
+
+    assert (course in archived_course_ids(payload)) is archived
+
+
+def test_archive_never_takes_a_course_whose_term_is_unknown(settings, archive_dir):
+    odd_id = add_old_course(settings, "2026_3X004", "Odd id", year=None, term=None)
+    short_id = add_old_course(settings, "26", "Short id", year=None, term=None)
+    for number, course in enumerate((odd_id, short_id), start=1):
+        add_file(settings, course, number, "a.pdf", b"payload")
+    unknown_before = snapshot(settings)
+
+    payload, code = storage.archive(settings, before="2099H2", to=archive_dir, apply=True, now=NOW)
+
+    assert code == 0 and payload["courses"] == [] and payload["files"] == 0
+    assert payload["excluded_courses"] == {"term_unknown": 2}
+    assert snapshot(settings) == unknown_before and not archive_dir.exists()
+
+
+def test_archive_includes_a_term_guessed_from_the_idnumber_and_says_so(settings, archive_dir):
+    guessed_old = add_old_course(settings, "20243X0992001", "Guessed old", year=None, term=None)  # 2024 後期
+    guessed_new = add_old_course(settings, "20263X0992001", "Guessed new", year=None, term=None)  # 2026 第1Q
+    add_file(settings, guessed_old, 1, "a.pdf", b"aaa")
+    add_file(settings, guessed_new, 2, "b.pdf", b"bbb")
+
+    payload, _code = storage.archive(settings, before=BEFORE, to=archive_dir, now=NOW)
+
+    (row,) = payload["courses"]
+    assert row["course_id"] == guessed_old
+    assert (row["academic_year"], row["term"], row["term_estimated"]) == (2024, "後期", True)
+    assert payload["excluded_courses"] == {"not_older": 1}
+
+
+def test_archive_moves_the_files_but_read_document_still_reads_the_text(settings, archive_dir):
+    course = add_old_course(settings)
+    original = add_file(settings, course, 1, "slides.pdf", b"%PDF slides")
+    add_text(settings, 1, "extracted slide text")
+
+    payload, code = storage.archive(settings, before=BEFORE, to=archive_dir, apply=True, now=NOW)
+
+    assert code == 0 and payload["failed"] == [] and (payload["moved"], payload["files"]) == (1, 1)
+    assert not original.exists()
+    moved = Path(local_path(settings, 1))
+    assert moved != original and archive_dir.resolve() in moved.parents
+    assert moved.read_bytes() == b"%PDF slides"
+    assert read_text(settings, 1) == "extracted slide text"
+    entry = json.loads((archive_dir / "archive-manifest.json").read_text(encoding="utf-8"))["entries"]["1"]
+    assert entry["sha256"] == hashlib.sha256(b"%PDF slides").hexdigest()
+    assert entry["original_rel"] == original.resolve().relative_to(settings.paths.cache_dir.resolve()).as_posix()
+    assert storage.storage_report(settings)["cache"] == {"bytes": 0, "files": 0}
+
+
+def test_archive_keeps_the_original_when_the_copy_does_not_match(settings, archive_dir, monkeypatch):
+    course = add_old_course(settings)
+    original = add_file(settings, course, 1, "slides.pdf", b"the real bytes")
+
+    def bad_copy(source, destination):
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(b"corrupted on the way")
+
+    monkeypatch.setattr(storage, "_copy_file", bad_copy)
+
+    payload, code = storage.archive(settings, before=BEFORE, to=archive_dir, apply=True, now=NOW)
+
+    assert code == 1 and payload["moved"] == 0
+    (failure,) = payload["failed"]
+    assert failure["attachment_id"] == 1 and "sha256" in failure["error"]
+    assert original.read_bytes() == b"the real bytes"
+    assert local_path(settings, 1) == str(original)
+    assert not list(archive_dir.rglob("slides.pdf"))  # the bad copy is cleaned up
+    manifest = archive_dir / "archive-manifest.json"
+    assert not manifest.exists() or json.loads(manifest.read_text(encoding="utf-8"))["entries"] == {}
+
+
+def test_archive_puts_everything_back_when_the_original_cannot_be_removed(settings, archive_dir, monkeypatch):
+    course = add_old_course(settings)
+    original = add_file(settings, course, 1, "slides.pdf", b"stuck")
+    real_unlink = Path.unlink
+
+    def unlink(self, *args, **kwargs):
+        if self == original.resolve():
+            raise PermissionError("in use")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+
+    payload, code = storage.archive(settings, before=BEFORE, to=archive_dir, apply=True, now=NOW)
+
+    assert code == 1 and "could not be removed" in payload["failed"][0]["error"]
+    assert original.read_bytes() == b"stuck" and local_path(settings, 1) == str(original)
+    assert not list(archive_dir.rglob("slides.pdf"))
+    assert json.loads((archive_dir / "archive-manifest.json").read_text(encoding="utf-8"))["entries"] == {}
+
+
+def test_archive_a_failure_on_one_file_does_not_stop_the_others(settings, archive_dir, monkeypatch):
+    course = add_old_course(settings)
+    first = add_file(settings, course, 1, "a.pdf", b"first")
+    second = add_file(settings, course, 2, "b.pdf", b"second")
+    real_copy = storage._copy_file
+
+    def flaky_copy(source, destination):
+        if source.name == "a.pdf":
+            raise OSError("disk full")
+        real_copy(source, destination)
+
+    monkeypatch.setattr(storage, "_copy_file", flaky_copy)
+
+    payload, code = storage.archive(settings, before=BEFORE, to=archive_dir, apply=True, now=NOW)
+
+    assert code == 1 and payload["moved"] == 1
+    assert first.exists() and not second.exists()
+    assert [f["attachment_id"] for f in payload["failed"]] == [1]
+
+
+def test_restore_puts_the_file_back_at_its_original_path(settings, archive_dir):
+    course = add_old_course(settings)
+    original = add_file(settings, course, 1, "slides.pdf", b"%PDF slides")
+    storage.archive(settings, before=BEFORE, to=archive_dir, apply=True, now=NOW)
+    assert not original.exists()
+
+    plan, plan_code = storage.restore(settings, source=archive_dir)
+    assert plan_code == 0 and plan["apply"] is False and (plan["files"], plan["bytes"], plan["moved"]) == (1, 11, 0)
+    assert plan["courses"] == [{"course_id": course, "course_name": "Old course", "files": 1, "bytes": 11}]
+    assert not original.exists()  # a plan changes nothing
+
+    payload, code = storage.restore(settings, source=archive_dir, apply=True)
+
+    assert code == 0 and payload["failed"] == [] and payload["moved"] == 1
+    assert original.read_bytes() == b"%PDF slides"
+    assert local_path(settings, 1) == str(original.resolve())
+    assert not list(archive_dir.rglob("slides.pdf"))
+    assert json.loads((archive_dir / "archive-manifest.json").read_text(encoding="utf-8"))["entries"] == {}
+    assert storage.storage_report(settings)["cache"] == {"bytes": 11, "files": 1}
+
+
+def test_restore_still_works_after_the_same_attachment_was_upserted(settings, archive_dir):
+    from uribo_mcp.repository import Repository
+
+    course = add_old_course(settings)
+    original = add_file(settings, course, 1, "slides.pdf", b"%PDF slides")
+    with database(settings.paths.db_path) as conn:
+        conn.execute("UPDATE attachments SET metadata_json='{\"keep\": true}' WHERE id=1")
+        conn.commit()
+    storage.archive(settings, before=BEFORE, to=archive_dir, apply=True, now=NOW)
+
+    with database(settings.paths.db_path) as conn:  # the next sync replaces metadata_json wholesale
+        result = Repository(conn).upsert_attachment(
+            {"course_id": course, "stable_key": "k1", "file_name": "slides.pdf", "metadata": {"fresh": 1}}
+        )
+    assert result.id == 1 and "metadata_json" in result.changed_fields
+    row = rows(settings, "attachments", "id=1")[0]
+    assert json.loads(row["metadata_json"]) == {"fresh": 1} and "archive" not in row["metadata_json"]
+    assert row["available"] == 1
+    assert row["local_path"] != str(original)  # upsert does not bring the path back
+
+    payload, code = storage.restore(settings, source=archive_dir, apply=True)
+
+    assert code == 0 and payload["moved"] == 1
+    assert original.read_bytes() == b"%PDF slides"
+    assert local_path(settings, 1) == str(original.resolve())
+
+
+def test_restore_does_not_touch_anything_when_the_archived_copy_changed(settings, archive_dir):
+    course = add_old_course(settings)
+    original = add_file(settings, course, 1, "slides.pdf", b"%PDF slides")
+    storage.archive(settings, before=BEFORE, to=archive_dir, apply=True, now=NOW)
+    (archived,) = archive_dir.rglob("slides.pdf")
+    archived.write_bytes(b"damaged")
+    archived_path = local_path(settings, 1)
+
+    payload, code = storage.restore(settings, source=archive_dir, apply=True)
+
+    assert code == 1 and payload["moved"] == 0 and "sha256" in payload["failed"][0]["error"]
+    assert not original.exists() and archived.read_bytes() == b"damaged"
+    assert local_path(settings, 1) == archived_path
+    assert "1" in json.loads((archive_dir / "archive-manifest.json").read_text(encoding="utf-8"))["entries"]
+
+
+def test_restore_will_not_overwrite_a_different_file_at_the_original_path(settings, archive_dir):
+    course = add_old_course(settings)
+    original = add_file(settings, course, 1, "slides.pdf", b"%PDF slides")
+    storage.archive(settings, before=BEFORE, to=archive_dir, apply=True, now=NOW)
+    original.parent.mkdir(parents=True, exist_ok=True)
+    original.write_bytes(b"downloaded again, newer")
+
+    payload, code = storage.restore(settings, source=archive_dir, apply=True)
+
+    assert code == 1 and "different file" in payload["failed"][0]["error"]
+    assert original.read_bytes() == b"downloaded again, newer"
+    assert list(archive_dir.rglob("slides.pdf"))
+
+
+def test_restore_refuses_manifest_paths_that_leave_the_folders(settings, archive_dir, tmp_path):
+    course = add_old_course(settings)
+    add_file(settings, course, 1, "slides.pdf", b"%PDF slides")
+    storage.archive(settings, before=BEFORE, to=archive_dir, apply=True, now=NOW)
+    manifest_path = archive_dir / "archive-manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["entries"]["1"]["original_rel"] = "../../escaped.pdf"
+    manifest["entries"]["1"]["archived_rel"] = "/etc/hosts"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    payload, code = storage.restore(settings, source=archive_dir, apply=True)
+
+    assert code == 1 and payload["moved"] == 0 and "malformed" in payload["failed"][0]["error"]
+    assert not (tmp_path / "escaped.pdf").exists() and not (settings.paths.data_dir.parent / "escaped.pdf").exists()
+
+
+def test_archive_twice_into_the_same_folder_keeps_the_earlier_records(settings, archive_dir):
+    first = add_old_course(settings, "x-first", "First")
+    add_file(settings, first, 1, "a.pdf", b"aaa")
+    storage.archive(settings, before=BEFORE, to=archive_dir, apply=True, now=NOW)
+    second = add_old_course(settings, "x-second", "Second", year=2023)
+    add_file(settings, second, 2, "b.pdf", b"bbb")
+
+    payload, code = storage.archive(settings, before=BEFORE, to=archive_dir, apply=True, now=NOW)
+
+    assert code == 0 and archived_course_ids(payload) == {second}  # the first is already outside the cache
+    manifest = json.loads((archive_dir / "archive-manifest.json").read_text(encoding="utf-8"))
+    assert sorted(manifest["entries"]) == ["1", "2"]
+
+    restored, restore_code = storage.restore(settings, source=archive_dir, apply=True)
+    assert restore_code == 0 and restored["moved"] == 2 and restored["files"] == 2
+
+
+def test_archive_and_restore_exit_2_and_change_nothing_while_sync_lock_is_held(settings, archive_dir, capsys, tmp_path):
+    course = add_old_course(settings)
+    original = add_file(settings, course, 1, "slides.pdf", b"%PDF slides")
+    config = tmp_path / "config.toml"
+    base = ["--config", str(config), "--root", str(tmp_path), "storage"]
+    before = snapshot(settings)
+
+    with FileLock(str(settings.paths.lock_path)):
+        code = cli.main([*base, "archive", "--before", BEFORE, "--to", str(archive_dir), "--apply"])
+
+    assert code == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["refused"] is True and "sync is running" in payload["reason"]
+    assert original.exists() and snapshot(settings) == before and not archive_dir.exists()
+
+    assert cli.main([*base, "archive", "--before", BEFORE, "--to", str(archive_dir), "--apply"]) == 0
+    capsys.readouterr()
+    with FileLock(str(settings.paths.lock_path)):
+        assert cli.main([*base, "restore", "--from", str(archive_dir), "--apply"]) == 2
+    assert not original.exists()  # still archived
+    capsys.readouterr()
+    assert cli.main([*base, "restore", "--from", str(archive_dir), "--apply"]) == 0
+    assert json.loads(capsys.readouterr().out)["moved"] == 1 and original.exists()
+
+
+def test_archive_refuses_a_bad_cutoff_or_a_folder_inside_the_cache(settings):
+    course = add_old_course(settings)
+    original = add_file(settings, course, 1, "slides.pdf", b"x")
+    for bad in ("2025", "2025H3", "H1", "2025-H1", "前期"):
+        payload, code = storage.archive(settings, before=bad, to=settings.paths.data_dir.parent / "out", apply=True)
+        assert code == 2 and payload["refused"] is True, bad
+    payload, code = storage.archive(settings, before=BEFORE, to=settings.paths.cache_dir / "inside", apply=True)
+    assert code == 2 and "outside the cache" in payload["reason"]
+    assert original.exists() and not (settings.paths.cache_dir / "inside").exists()
+
+
+def test_archive_leaves_symlinks_and_files_outside_the_cache_alone(settings, archive_dir, tmp_path):
+    course = add_old_course(settings)
+    outside = tmp_path / "outside.pdf"
+    outside.write_bytes(b"not in the cache")
+    link = settings.paths.cache_dir / "attachments" / str(course) / "link.pdf"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(outside)
+    with database(settings.paths.db_path) as conn:
+        conn.executemany(
+            "INSERT INTO attachments(id, course_id, stable_key, file_name, local_path) VALUES (?, ?, ?, ?, ?)",
+            [(1, course, "k1", "outside.pdf", str(outside)), (2, course, "k2", "link.pdf", str(link))],
+        )
+        conn.commit()
+
+    payload, code = storage.archive(settings, before=BEFORE, to=archive_dir, apply=True, now=NOW)
+
+    assert code == 0 and payload["files"] == 0 and payload["moved"] == 0
+    assert outside.exists() and link.is_symlink()
+
+
+def test_archive_skips_a_file_that_two_attachments_share(settings, archive_dir):
+    course = add_old_course(settings)
+    shared = add_file(settings, course, 1, "shared.pdf", b"shared")
+    with database(settings.paths.db_path) as conn:
+        conn.execute(
+            "INSERT INTO attachments(id, course_id, stable_key, file_name, local_path) VALUES (2, ?, 'k2', 'shared.pdf', ?)",
+            (course, str(shared)),
+        )
+        conn.commit()
+
+    payload, code = storage.archive(settings, before=BEFORE, to=archive_dir, apply=True, now=NOW)
+
+    assert code == 1 and payload["moved"] == 0 and {f["kind"] for f in payload["failed"]} == {"shared_file"}
+    assert shared.read_bytes() == b"shared"

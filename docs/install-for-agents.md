@@ -235,4 +235,9 @@ claude mcp remove uribo-mcp --scope user
 削減は `uv run uribo-mcp storage prune` で計画を出して見せ、ユーザーが了承してから `--apply` を付ける
 （`--apply` は同期中だと終了コード 2 で止まる。待ってやり直す）。消すのは「どの添付からも参照されず、参照中のファイルと
 同一のキャッシュファイル」、古いログ、古い履歴の行だけで、教材は消えない。`--vacuum` を足すとデータベースも詰める。
-`storage` と `storage prune` は MCP ツールには無い。エージェントがファイルを自分で消さない。
+古い学期の教材を別の場所へ移したいと言われたら、`uv run uribo-mcp storage archive --before 2025H2 --to <DIR>` で計画
+（科目ごとの件数・容量、推定の学期には `term_estimated: true`）を見せ、ユーザーが了承してから `--apply` を付ける。
+移すだけで消さない。元に戻すのは `uv run uribo-mcp storage restore --from <DIR> --apply`。DIR の `archive-manifest.json`
+が無いと戻せないので、DIR ごと保管するよう伝える。`--apply` は同期中だと終了コード 2 で止まる。
+
+`storage` と `storage prune`・`storage archive`・`storage restore` は MCP ツールには無い。エージェントがファイルを自分で消さない。

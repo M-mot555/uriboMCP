@@ -184,6 +184,27 @@ CLI だけの機能で、MCP ツールには出しません。
 - `--history`: `sync_jobs` は終了から 30 日、`scrape_log` は 90 日（ソースごとの最新行と最新の成功行は残す）、`item_revisions` は 365 日を超えた行を消します
 - `--vacuum`: 削除の後に VACUUM を行います
 
+古い学期の教材は、消さずに別のフォルダ（外付けドライブなど）へ移せます。
+
+```powershell
+uv run uribo-mcp storage archive --before 2025H2 --to "E:\uribo-archive"           # 計画と見込み量だけ（何も変えません）
+uv run uribo-mcp storage archive --before 2025H2 --to "E:\uribo-archive" --apply   # 実際に移す
+uv run uribo-mcp storage restore --from "E:\uribo-archive" --apply                 # 元の場所へ戻す
+```
+
+- 対象は「同期されなくなった科目（`available=0`）で、学期が `--before` より前」のものだけです。
+  `2025H2` なら 2025 年度の後期より前（〜2025 前期）を移します。前期・第1・第2クォーターが `H1`、
+  後期・第3・第4クォーターが `H2` です。通年・集中など学期が分からない科目や、同期されている科目は移しません。
+  idnumber からの推定で決まった学期も対象で、計画に `term_estimated: true` と出ます
+- 1 ファイルずつ「コピー → sha256 の照合 → `attachments.local_path` の更新 → 元の削除」を行い、照合が合わなければ元を残します。
+  失敗したものは `failed[]` に出て、終了コードは 1 です
+- 移した記録は DIR の `archive-manifest.json` にだけ残ります（同期が `metadata_json` を書き換えても消えません）。
+  このファイルと `files/` を一緒に保管してください。`restore` はこのファイルだけを見ます
+- 抽出済みの本文はデータベースに残るので、移した後も検索と `read_document` は使えます。ファイルそのもの
+  （書き出しなど）が要るときは `restore` で戻します
+- `--apply` が無ければ何も変わりません（DIR も作りません）。`--apply` は `sync.lock` を取り、同期中は終了コード 2 で止まります。
+  DIR はキャッシュの外にしてください
+
 終了コード: 0 / 1（一部の削除に失敗。JSON の `failed` に出る）/ 2（同期中で断った）。
 
 ## 安全のための設計
