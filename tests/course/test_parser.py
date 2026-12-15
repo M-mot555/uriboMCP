@@ -323,6 +323,24 @@ def test_report_contents_is_read_from_the_quill_script_not_the_page_text():
     assert detail["submission_status"] == "submitted"
 
 
+def test_the_contents_fallback_reads_only_a_field_headed_exactly_naiyou():
+    html = """
+<div id="pageContents"><div id="report_view">
+  <div class="contents-detail contents-display-flex">
+    <div class="contents-header-txt"><span class="bold-txt">タイトル</span></div>
+    <div class="contents-input-area"><span>課題A</span></div></div>
+  <div class="contents-detail contents-display-flex">
+    <div class="contents-header-txt"><span class="bold-txt">提出内容</span></div>
+    <div class="contents-input-area"><span>STUDENT TEXT</span></div></div>
+</div></div>
+"""
+    detail = parse_assignment_detail(html, idnumber="C1", report_id="9")
+    assert detail["body"] is None
+
+    exact = html.replace("提出内容", "内容").replace("STUDENT TEXT", "説明の本文")
+    assert parse_assignment_detail(exact, idnumber="C1", report_id="9")["body"] == "説明の本文"
+
+
 def test_report_contents_absent_on_a_page_with_only_the_submission_text():
     detail = parse_assignment_detail(SUBMISSION_TEXT_ONLY_HTML, idnumber="C1", report_id="9")
     assert detail["body"] is None
