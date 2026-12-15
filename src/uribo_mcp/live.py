@@ -540,14 +540,29 @@ class _UriboBrowser:
         self.interval = interval
         self.sleep = sleep
         self.requests = 0
+        self.fetched = False  # something was already opened on Uribo-net in this session
 
     def guarded_get(self, url: str) -> None:
         guarded_get(self.driver, url, before=self._pace)
 
-    def _pace(self) -> None:
-        if self.requests:
+    def wait_turn(self) -> None:
+        """Wait the request interval unless nothing was opened yet.
+
+        Every fetch of Uribo-net goes through here, the favicon and the login's
+        own navigations included, so that two fetches are never closer than
+        the interval.
+        """
+        if self.fetched:
             self.sleep(self.interval)
+        self.fetched = True
+
+    def _pace(self) -> None:
+        self.wait_turn()
         self.requests += 1
+
+    def get_uncounted(self, url: str) -> None:
+        """``guarded_get`` for the favicon: paced, but not one of the counted screens."""
+        guarded_get(self.driver, url, before=self.wait_turn)
 
     def follow(self, href: str) -> None:
         """Open a link taken from the current page, resolved against the current URL."""
@@ -575,7 +590,7 @@ def _clear_browser_cookies(driver) -> None:
         pass
 
 
-def _inject_uribo_vault(driver, vault: CookieVault) -> bool:
+def _inject_uribo_vault(browser: _UriboBrowser, vault: CookieVault) -> bool:
     """Restore the saved Uribo-net cookies, one per name, host-only.
 
     The favicon load that puts the browser on the host gets a fresh
@@ -590,7 +605,8 @@ def _inject_uribo_vault(driver, vault: CookieVault) -> bool:
     cookies = vault.load("uribo")
     if not cookies:
         return False
-    driver.get(URIBO_FAVICON)
+    driver = browser.driver
+    browser.get_uncounted(URIBO_FAVICON)
     for raw in unique_cookies(cookies, URIBO_HOST):
         domain = str(raw.get("domain") or "")
         if not URIBO_HOST.endswith(domain.lstrip(".")):
@@ -626,7 +642,7 @@ def _open_uribo_top(browser: _UriboBrowser, vault: CookieVault) -> None:
     screen (K12 (b); the parallel cookies were seen in KL r2).
     """
     driver = browser.driver
-    restored = _inject_uribo_vault(driver, vault)
+    restored = _inject_uribo_vault(browser, vault)
     if restored:
         browser.guarded_get(URIBO_TOP)
     if not restored or browser.auth_error():
@@ -634,7 +650,8 @@ def _open_uribo_top(browser: _UriboBrowser, vault: CookieVault) -> None:
         if reason:  # sign-in is paused: open nothing more (``_login_once`` would refuse too)
             raise AuthenticationRequired(reason)
         _clear_browser_cookies(driver)
-        browser.guarded_get(URIBO_FAVICON)
+        browser.get_uncounted(URIBO_FAVICON)
+        browser.wait_turn()  # the login opens Uribo-net again; the top page after it waits in guarded_get
         _login_once(driver, URIBO_TOP, URIBO_HOST)
         browser.guarded_get(URIBO_TOP)
         if browser.auth_error():

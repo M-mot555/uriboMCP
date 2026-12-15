@@ -335,7 +335,7 @@ def test_valid_cookies_need_no_login_and_requests_are_paced(harness) -> None:
     # favicon (cookie injection), top, two class-cancellation weeks, the
     # portfolio, notice board, two genres.
     assert len(browser.opened) == 8 and pages.requests == 7
-    assert sleeps == [settings.sync.request_interval_seconds] * 6
+    assert sleeps == [settings.sync.request_interval_seconds] * 7  # between all 8 opens, favicon included
     assert all("_eventId=confirm" not in url for url in browser.opened)
 
 
@@ -454,3 +454,32 @@ def test_genre_table_without_genre_links_is_not_complete(harness) -> None:
     assert result["complete"] is False and result["unavailable"] == 0
     assert result["shortfalls"] == ["keiji: no genre link was read from the genre table"]
     assert set(_available(settings).values()) == {1}
+
+
+# ------------------------------------------------------------ request interval
+def _timeline(events: list[str]) -> list[str]:
+    return [e.split()[0] for e in events if e.startswith(("get ", "sleep "))]
+
+
+@pytest.mark.parametrize("start", ["saved_valid", "saved_rejected", "no_cookies"])
+def test_no_two_uribo_fetches_are_closer_than_the_interval(harness, monkeypatch, start) -> None:
+    """Favicon, the login's own page and the top page after it are paced too (RW3 S3)."""
+    settings, make, events, _, _ = harness
+    site = FakeSite(signed_in=start == "saved_valid", login_works=True)
+    browser = make(site, saved_cookies=start != "no_cookies")
+
+    def login_that_opens_a_page(driver, start_url, expected_host):
+        events.append("login")
+        driver.get(start_url)  # what _login_once does first
+        site.signed_in = True
+
+    monkeypatch.setattr(live, "_login_once", login_that_opens_a_page)
+    live.fetch_uribo_pages(settings, sleep=lambda seconds: events.append(f"sleep {seconds}"))
+    assert settings.sync.request_interval_seconds >= 3
+    gaps = [e for e in events if e.startswith("sleep ")]
+    assert all(float(e.split()[1]) >= settings.sync.request_interval_seconds for e in gaps)
+    timeline = _timeline(events)
+    assert len(timeline) > 8 and timeline[0] == "get" and browser.closed
+    assert all(
+        not (a == "get" and b == "get") for a, b in zip(timeline, timeline[1:], strict=False)
+    ), timeline
