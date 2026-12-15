@@ -106,9 +106,10 @@ def _parser() -> argparse.ArgumentParser:
         description=(
             "Shows what would be removed and how much space it frees. Only cache files that "
             "no attachment refers to and that are byte-identical to a referenced file are "
-            "deleted; course material is never deleted automatically. With none of "
-            "--orphans/--logs/--history the three are selected (--vacuum is always explicit). "
-            "--apply takes sync.lock and exits 2 while a sync is running."
+            "deleted; course material is never deleted automatically. Without --apply, "
+            "none of --orphans/--logs/--history shows the plan of all three (--vacuum is "
+            "always explicit). --apply needs at least one of them: without one it changes "
+            "nothing and exits 2. --apply takes sync.lock and exits 2 while a sync is running."
         ),
     )
     prune.add_argument("--orphans", action="store_true", help="orphan cache files identical to a kept file")
