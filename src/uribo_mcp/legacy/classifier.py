@@ -5,7 +5,9 @@ from typing import Any
 
 from .common import is_actionable_open, normalize_text
 
-RELEVANT_CATEGORIES = ("announcement", "news", "material")
+# class_change titles carry the course name, so a change to one of the
+# student's own courses is "relevant" (design D9).
+RELEVANT_CATEGORIES = ("announcement", "news", "material", "class_change")
 
 
 def matched_course(title: str | None, body: str | None, courses_norm: Iterable[str]) -> bool:

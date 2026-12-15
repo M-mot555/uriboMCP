@@ -8,8 +8,8 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
-from urllib.parse import urlparse
+from dataclasses import dataclass, field
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import requests
 
@@ -111,9 +111,13 @@ def _login_once(driver, start_url: str, expected_host: str) -> None:
 
 
 def _url_label(url: str) -> str:
-    """Host and path only; SAML/OIDC query strings never go into messages."""
+    """Host, port and path only; SAML/OIDC query strings and user info never go into messages."""
     parsed = urlparse(str(url))
-    return f"{parsed.netloc}{parsed.path}"
+    try:
+        port = f":{parsed.port}" if parsed.port else ""
+    except ValueError:  # not a number or out of range
+        port = ""
+    return f"{parsed.hostname or ''}{port}{parsed.path}"
 
 
 def _form_shown_again(driver, submitted_field) -> bool:
@@ -427,40 +431,344 @@ def _requests_from_cookies(cookies: list[dict]) -> requests.Session:
     return session
 
 
-def fetch_uribo_html(settings: Settings) -> str:
-    """Fetch the stable CampusSquare notice-list flow with one SSO attempt."""
+# ------------------------------------------------------------------ Uribo-net
+URIBO_HOST = "kym22-web.ofc.kobe-u.ac.jp"
+URIBO_TOP = f"https://{URIBO_HOST}/campusweb/"
+URIBO_FAVICON = f"https://{URIBO_HOST}/favicon.ico"
+_COOKIE_KEYS = frozenset({"name", "value", "path", "domain", "secure", "httpOnly", "sameSite"})
+URIBO_DO_PATH = "/campusweb/campussquare.do"
+# Read-only CampusSquare screens: notice board, class cancellations, portfolio.
+URIBO_FLOWS = frozenset({"KJW0001100-flow", "KHW0001100-flow", "JPW0001000-flow"})
+KEIJI_FLOW = "KJW0001100-flow"
+KYUKO_FLOW = "KHW0001100-flow"
+PORTFOLIO_FLOW = "JPW0001000-flow"
+# Genre lists opened per sync (design §4.4).
+MAX_KEIJI_GENRE_PAGES = 6
+# Class-cancellation weeks (this week's flow and its "週>>") and portfolio pages.
+KYUKO_WEEKS = 2
+PORTFOLIO_PAGES = 1
+# driver.get calls on Uribo-net in one sync without a login: favicon, top and
+# the notice-board start screen, plus the pages above (design §4.4).
+MAX_URIBO_REQUESTS = 3 + MAX_KEIJI_GENRE_PAGES + KYUKO_WEEKS + PORTFOLIO_PAGES
+# Extra query keys allowed next to an event, besides _flowExecutionKey.
+_GENRE_LIST_KEYS = frozenset({"keijitype", "genrecd"})
+_LINK_SEARCH_KEYS = frozenset(
+    {"shozokuCode", "gakunen", "kyokanCode", "day", "dispData", "dispType"}
+)
+
+
+def guarded_get(driver, url: str, *, before=None) -> None:
+    """Open ``url`` only if it is one of the five read-only Uribo-net forms.
+
+    The host must match exactly (no user info, no port, no path parameters).
+    Allowed: the top page (no query), the favicon, a ``_flowId`` in
+    URIBO_FLOWS, ``_eventId=dispKeijiListGenre`` and ``_eventId_linkSearch``
+    (the latter two with a ``_flowExecutionKey``).  Every other event
+    (displayMidoku, confirm, detailRishu, syllabus, ...) and every other flow
+    raises PermissionError before the browser moves, so marking notices read
+    or opening forms cannot happen by following a link.  ``before`` runs
+    after the check and before the request (the request interval).
+    """
     from selenium.common.exceptions import TimeoutException
 
-    host = "kym22-web.ofc.kobe-u.ac.jp"
-    base = f"https://{host}/campusweb"
-    start = f"{base}/"
-    notice_url = f"{base}/campussquare.do?_flowId=KJW0001100-flow"
-    driver = make_chrome_driver(page_load_strategy="eager")
-    driver.set_page_load_timeout(40)
-    vault = CookieVault(settings.paths.credentials_dir)
-
-    def tolerant_get(url: str) -> None:
-        try:
-            driver.get(url)
-        except TimeoutException:
-            pass
-        try:
-            driver.execute_script("window.stop();")
-        except Exception:
-            pass
-
+    parsed = urlparse(str(url))
+    if (
+        parsed.scheme != "https"
+        or parsed.netloc != URIBO_HOST  # exactly the host: no userinfo, no port
+        or parsed.params
+        or parsed.fragment
+    ):
+        raise PermissionError(f"Uribo-net URL refused: {_url_label(url)}")
+    query = parse_qs(parsed.query, keep_blank_values=True)
+    keys = set(query)
+    allowed = False
+    if any(len(values) != 1 for values in query.values()):
+        allowed = False
+    elif parsed.path in {"/campusweb/", "/favicon.ico"}:
+        allowed = not parsed.query
+    elif parsed.path == URIBO_DO_PATH:
+        key = query.get("_flowExecutionKey", [""])[0]
+        allowed = (
+            (keys == {"_flowId"} and query["_flowId"][0] in URIBO_FLOWS)
+            or (
+                bool(key)
+                and query.get("_eventId") == ["dispKeijiListGenre"]
+                and keys <= {"_flowExecutionKey", "_eventId"} | _GENRE_LIST_KEYS
+            )
+            or (
+                bool(key)
+                and "_eventId_linkSearch" in keys
+                and keys <= {"_flowExecutionKey", "_eventId_linkSearch"} | _LINK_SEARCH_KEYS
+            )
+        )
+    if not allowed:
+        raise PermissionError(f"Uribo-net URL refused: {_url_label(url)}")
+    if before is not None:
+        before()
     try:
-        restored = _inject_vault(driver, vault, "uribo", f"https://{host}")
-        if restored:
-            tolerant_get(start)
-        if not restored or host not in driver.current_url:
-            _login_once(driver, start, host)
-            tolerant_get(start)
-        vault.save("uribo", driver.get_cookies())
-        tolerant_get(notice_url)
-        return driver.page_source
+        driver.get(url)
+    except TimeoutException:
+        pass
+    try:
+        driver.execute_script("window.stop();")
+    except Exception:
+        pass
+
+
+@dataclass
+class UriboPages:
+    """Pages read in one Uribo-net browser session.
+
+    ``keiji_genres`` maps ``"{keijitype}/{genrecd}"`` to the genre list HTML of
+    each genre that opened; a genre that failed is in ``failures`` instead.
+    """
+
+    keiji_top: str = ""
+    keiji_genres: dict[str, str] = field(default_factory=dict)
+    failures: list[str] = field(default_factory=list)
+    requests: int = 0
+    # Class cancellations (this week, then next week) and the portfolio.  Each
+    # part fails on its own: its error goes to ``kyuko_failures`` /
+    # ``portfolio_failures`` and the other parts are still read and written.
+    kyuko_weeks: list[str] = field(default_factory=list)
+    kyuko_failures: list[str] = field(default_factory=list)
+    portfolio: str | None = None
+    portfolio_failures: list[str] = field(default_factory=list)
+
+
+class _UriboBrowser:
+    """One Selenium session on Uribo-net; every navigation goes through guarded_get."""
+
+    def __init__(self, driver, *, interval: float, sleep) -> None:
+        self.driver = driver
+        self.interval = interval
+        self.sleep = sleep
+        self.requests = 0
+        self.fetched = False  # something was already opened on Uribo-net in this session
+
+    def guarded_get(self, url: str) -> None:
+        guarded_get(self.driver, url, before=self._pace)
+
+    def wait_turn(self) -> None:
+        """Wait the request interval unless nothing was opened yet.
+
+        Every fetch of Uribo-net goes through here, the favicon and the login's
+        own navigations included, so that two fetches are never closer than
+        the interval.
+        """
+        if self.fetched:
+            self.sleep(self.interval)
+        self.fetched = True
+
+    def _pace(self) -> None:
+        self.wait_turn()
+        self.requests += 1
+
+    def get_uncounted(self, url: str) -> None:
+        """``guarded_get`` for the favicon: paced, but not one of the counted screens."""
+        guarded_get(self.driver, url, before=self.wait_turn)
+
+    def follow(self, href: str) -> None:
+        """Open a link taken from the current page, resolved against the current URL."""
+        self.guarded_get(urljoin(str(self.driver.current_url or URIBO_TOP), href))
+
+    def auth_error(self) -> bool:
+        from uribo_mcp.legacy.uribo import is_auth_error
+
+        return is_auth_error(self.driver.page_source, self.driver.current_url)
+
+
+def _clear_browser_cookies(driver) -> None:
+    """Drop every cookie in this browser (Uribo-net and the SSO hosts).
+
+    ``delete_all_cookies`` only reaches the current page's domain, so Chrome's
+    CDP command is used as well; fakes without either are left alone.
+    """
+    try:
+        driver.execute_cdp_cmd("Network.clearBrowserCookies", {})
+    except Exception:
+        pass
+    try:
+        driver.delete_all_cookies()
+    except Exception:
+        pass
+
+
+def _inject_uribo_vault(browser: _UriboBrowser, vault: CookieVault) -> bool:
+    """Restore the saved Uribo-net cookies, one per name, host-only.
+
+    The favicon load that puts the browser on the host gets a fresh
+    load-balancer cookie (``BIGipServer…``) from the server.  Restoring the
+    saved cookies host-only replaces it, so the top page is sent to the
+    server that holds the saved session; restoring them with a ``domain``
+    (``_inject_vault``) left both cookies in the browser (seen on the live
+    site, KL).
+    """
+    from uribo_mcp.auth import unique_cookies
+
+    cookies = vault.load("uribo")
+    if not cookies:
+        return False
+    driver = browser.driver
+    browser.get_uncounted(URIBO_FAVICON)
+    for raw in unique_cookies(cookies, URIBO_HOST):
+        domain = str(raw.get("domain") or "")
+        if not URIBO_HOST.endswith(domain.lstrip(".")):
+            continue
+        cookie = {
+            key: value
+            for key, value in raw.items()
+            if key in _COOKIE_KEYS and not (key == "domain" and value == URIBO_HOST)
+        }
+        try:
+            driver.add_cookie(cookie)
+        except Exception:
+            continue
+    return True
+
+
+def _open_uribo_top(browser: _UriboBrowser, vault: CookieVault) -> None:
+    """Reach the signed-in top page with at most one KNOSSOS login.
+
+    Saved cookies are tried first.  If none were saved, or the top page is the
+    auth-error page / an SSO URL / another host, every browser cookie is
+    cleared (otherwise ``_login_once`` sees the Uribo-net host and does
+    nothing) and ``_login_once`` runs once.  Still failing after that is
+    AuthenticationRequired.
+
+    Before the login, one favicon load without cookies gets exactly one
+    load-balancer cookie, so the login and every screen after it go to one
+    server.  Without it the page the login lands on loads its parts in
+    parallel, each part's answer sets a different load-balancer cookie, and
+    the browser ends up sent to a server that does not hold the new session:
+    CampusSquare then answers the next in-flow link (``週>>``) with its
+    sign-in error page, whose ``logout()`` ends the session for every later
+    screen (K12 (b); the parallel cookies were seen in KL r2).
+    """
+    driver = browser.driver
+    restored = _inject_uribo_vault(browser, vault)
+    if restored:
+        browser.guarded_get(URIBO_TOP)
+    if not restored or browser.auth_error():
+        reason = login_block_reason()
+        if reason:  # sign-in is paused: open nothing more (``_login_once`` would refuse too)
+            raise AuthenticationRequired(reason)
+        _clear_browser_cookies(driver)
+        browser.get_uncounted(URIBO_FAVICON)
+        browser.wait_turn()  # the login opens Uribo-net again; the top page after it waits in guarded_get
+        _login_once(driver, URIBO_TOP, URIBO_HOST)
+        browser.guarded_get(URIBO_TOP)
+        if browser.auth_error():
+            raise AuthenticationRequired(
+                "Uribo-net still shows its sign-in error after one KNOSSOS login "
+                f"(stopped at {_url_label(driver.current_url)})"
+            )
+    from uribo_mcp.auth import unique_cookies
+
+    vault.save("uribo", unique_cookies(driver.get_cookies(), URIBO_HOST))
+
+
+def _read_keiji(browser: _UriboBrowser, pages: UriboPages) -> None:
+    """Open the notice-board start screen, then each genre list that has notices."""
+    from uribo_mcp.legacy.uribo import UriboPageError, genres_to_open, parse_genre_list
+
+    driver = browser.driver
+    browser.guarded_get(f"https://{URIBO_HOST}{URIBO_DO_PATH}?_flowId={KEIJI_FLOW}")
+    if browser.auth_error():
+        raise UriboPageError("keiji: the notice-board page was the sign-in error page")
+    top = driver.page_source
+    genres = genres_to_open(parse_genre_list(top))  # UriboPageError without the table
+    pages.keiji_top = top
+    for genre in genres[:MAX_KEIJI_GENRE_PAGES]:
+        # The genre links on the start screen all carry its _flowExecutionKey;
+        # they are followed as given, never rebuilt.
+        browser.follow(genre.href)
+        if browser.auth_error():
+            pages.failures.append(f"keiji genre {genre.key}: sign-in error page")
+            break
+        pages.keiji_genres[genre.key] = driver.page_source
+
+
+def _read_kyuko(browser: _UriboBrowser, pages: UriboPages) -> None:
+    """This week's class-cancellation screen, then the week its "週>>" link opens.
+
+    The next week is reached only through the link on the page (never a
+    rebuilt URL).  A page that is the sign-in error page or has no usable
+    "週>>" link stops this part; the weeks already read are kept.
+    """
+    from uribo_mcp.legacy.uribo import kyuko_next_week_href
+
+    driver = browser.driver
+    browser.guarded_get(f"https://{URIBO_HOST}{URIBO_DO_PATH}?_flowId={KYUKO_FLOW}")
+    for week in range(KYUKO_WEEKS):
+        if browser.auth_error():
+            pages.kyuko_failures.append(f"kyuko week {week + 1}: sign-in error page")
+            return
+        html = driver.page_source
+        pages.kyuko_weeks.append(html)
+        if week + 1 < KYUKO_WEEKS:
+            browser.follow(kyuko_next_week_href(html))  # UriboPageError without 週>>
+
+
+def _read_portfolio(browser: _UriboBrowser, pages: UriboPages) -> None:
+    """The class-portfolio start screen (current term only; no detail page)."""
+    browser.guarded_get(f"https://{URIBO_HOST}{URIBO_DO_PATH}?_flowId={PORTFOLIO_FLOW}")
+    if browser.auth_error():
+        pages.portfolio_failures.append("portfolio: sign-in error page")
+        return
+    pages.portfolio = browser.driver.page_source
+
+
+def _read_part(read, browser: _UriboBrowser, pages: UriboPages, failures: list[str], label: str) -> None:
+    """Run one screen reader; its failure is recorded and the next part still runs."""
+    try:
+        read(browser, pages)
+    except Exception as exc:  # one screen failing must not stop the others (§4.5)
+        failures.append(f"{label}: {type(exc).__name__}: {exc}")
+
+
+def fetch_uribo_pages(
+    settings: Settings, *, driver_factory=None, sleep=None
+) -> UriboPages:
+    """Read the Uribo-net screens in one browser session with one SSO attempt.
+
+    Order: top page, class cancellations (two weeks), portfolio, notice board.
+    Raises AuthenticationRequired when the top page cannot be reached signed
+    in; nothing is returned to be written then.  After that each screen fails
+    on its own (recorded in ``failures`` for the notice board,
+    ``kyuko_failures`` and ``portfolio_failures``), so one bad screen never
+    reads as "0 rows" and never stops the other screens from being written.
+    At most MAX_URIBO_REQUESTS pages are opened when no login runs.
+    """
+    import time
+
+    factory = driver_factory or (lambda: make_chrome_driver(page_load_strategy="eager"))
+    driver = factory()
+    try:
+        driver.set_page_load_timeout(40)
+    except Exception:
+        pass
+    vault = CookieVault(settings.paths.credentials_dir)
+    browser = _UriboBrowser(
+        driver,
+        interval=settings.sync.request_interval_seconds,
+        sleep=sleep or time.sleep,
+    )
+    pages = UriboPages()
+    try:
+        _open_uribo_top(browser, vault)
+        _read_part(_read_kyuko, browser, pages, pages.kyuko_failures, "kyuko")
+        _read_part(_read_portfolio, browser, pages, pages.portfolio_failures, "portfolio")
+        _read_part(_read_keiji, browser, pages, pages.failures, "keiji")
+        return pages
     finally:
+        pages.requests = browser.requests
         driver.quit()
+
+
+def fetch_uribo_html(settings: Settings) -> str:
+    """Notice-board start screen only; kept for callers of the old name."""
+    return fetch_uribo_pages(settings).keiji_top
 
 
 def _load_google_credentials(
@@ -527,8 +835,11 @@ def google_token_summary(settings: Settings) -> dict[str, bool]:
 __all__ = [
     "LoginCheck",
     "authenticated_lms",
+    "UriboPages",
     "check_kobe_login",
     "fetch_uribo_html",
+    "fetch_uribo_pages",
+    "guarded_get",
     "gmail_service",
     "google_token_summary",
     "make_chrome_driver",

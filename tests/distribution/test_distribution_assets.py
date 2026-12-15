@@ -397,6 +397,27 @@ def test_agent_skill_is_loadable_and_names_only_real_tools() -> None:
     assert "/Users/" not in text and "C:\\Users\\" not in text
 
 
+def test_agent_skill_has_no_personal_terms_and_covers_the_new_uses() -> None:
+    import re
+
+    text = (ROOT / "skills" / "uribo-mcp" / "SKILL.md").read_text(encoding="utf-8")
+    personal = re.compile(
+        r"onedrive|hermes|brain|kanban|timetrack|notion|アルバイト|奨学金|/Users/|C:\\Users",
+        re.IGNORECASE,
+    )
+    assert personal.findall(text) == []
+    for topic in (
+        "submission_status",
+        "refresh_already_active",
+        "get_syllabus",
+        "class_changes",
+        "term_estimated",
+        "summary.stale",
+        "refresh_active",
+    ):
+        assert topic in text, topic
+
+
 def test_every_repository_link_names_the_owner_in_pyproject() -> None:
     """A link to another owner sends installs to whoever holds that name."""
     import re

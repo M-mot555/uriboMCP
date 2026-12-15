@@ -200,3 +200,111 @@ def test_reads_without_ocr_names_text_formats_only(tmp_path):
     assert reads_without_ocr("notes.ipynb")
     for name in ("slides.pdf", "scan.png", "bundle.zip", "Makefile"):
         assert not reads_without_ocr(tmp_path / name), name
+
+
+# --- zip bombs and DOCTYPE in Office files -----------------------------------------------------
+
+LIMIT = 1_000_000
+SHEET_HEAD = "<worksheet xmlns='x'><sheetData><row><c t='inlineStr'><is><t>"
+SHEET_TAIL = "</t></is></c></row></sheetData></worksheet>"
+
+
+def _sheet(padding: int) -> str:
+    return SHEET_HEAD + "ok" + " " * padding + SHEET_TAIL
+
+
+def _deflated(path: Path, parts: dict[str, str]) -> Path:
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, text in parts.items():
+            archive.writestr(name, text)
+    return path
+
+
+def test_an_entry_that_expands_past_max_bytes_is_an_extraction_error(tmp_path):
+    xlsx = _deflated(tmp_path / "bomb.xlsx", {"xl/worksheets/sheet1.xml": _sheet(5 * LIMIT)})
+    assert xlsx.stat().st_size < LIMIT // 10  # small on disk, so the file-size check passes
+
+    result = extract_document(xlsx, limits=DocumentLimits(max_bytes=LIMIT))
+
+    assert result.status == "error" and "size_limit_exceeded" in result.error and result.pages == ()
+
+
+def test_the_entries_of_one_office_file_share_max_bytes_in_total(tmp_path):
+    sheets = {f"xl/worksheets/sheet{n}.xml": _sheet(LIMIT * 4 // 10) for n in (1, 2, 3)}  # 0.4 x limit each
+    xlsx = _deflated(tmp_path / "many.xlsx", sheets)
+    limits = DocumentLimits(max_bytes=LIMIT)
+
+    result = extract_document(xlsx, limits=limits)
+
+    assert result.status == "error" and "size_limit_exceeded" in result.error
+    two = _deflated(tmp_path / "two.xlsx", dict(list(sheets.items())[:2]))
+    assert extract_document(two, limits=limits).status == "ok"  # 0.8 x limit in total is fine
+
+
+def test_docx_and_pptx_expansion_is_bounded_too(tmp_path):
+    big = "<w:document xmlns:w='w'><w:t>ok" + " " * (5 * LIMIT) + "</w:t></w:document>"
+    docx = _deflated(tmp_path / "bomb.docx", {"word/document.xml": big})
+    pptx = _deflated(tmp_path / "bomb.pptx", {"ppt/slides/slide1.xml": big})
+    for path in (docx, pptx):
+        result = extract_document(path, limits=DocumentLimits(max_bytes=LIMIT))
+        assert result.status == "error" and "size_limit_exceeded" in result.error, path.name
+
+
+def test_an_entry_that_understates_its_size_is_stopped_while_it_is_read():
+    import io
+
+    import pytest
+
+    from uribo_mcp.documents.extractor import _ZipBudget
+
+    class Info:
+        file_size = 10
+
+    class Lying:
+        def getinfo(self, name):
+            return Info()
+
+        def open(self, name):
+            return io.BytesIO(b" " * 5000)
+
+    with pytest.raises(ValueError, match="size_limit_exceeded"):
+        _ZipBudget(Lying(), 1000).read("xl/worksheets/sheet1.xml")
+
+
+def test_office_xml_with_a_doctype_is_not_read(tmp_path):
+    doctype = '<!DOCTYPE x [<!ENTITY a "boom">]>'
+    docx = _deflated(tmp_path / "d.docx", {"word/document.xml": doctype + "<w:document xmlns:w='w'><w:t>&a;</w:t></w:document>"})
+    pptx = _deflated(tmp_path / "d.pptx", {"ppt/slides/slide1.xml": doctype + "<p:sld xmlns:p='p'><p:t>&a;</p:t></p:sld>"})
+    shared = _deflated(
+        tmp_path / "d.xlsx",
+        {"xl/sharedStrings.xml": doctype + "<sst xmlns='x'><si><t>&a;</t></si></sst>",
+         "xl/worksheets/sheet1.xml": _sheet(0)},
+    )
+    for path in (docx, pptx, shared):
+        result = extract_document(path)
+        assert result.status == "error" and "DOCTYPE" in result.error and result.pages == (), path.name
+
+
+def test_a_docx_without_word_document_xml_is_an_extraction_error(tmp_path):
+    path = tmp_path / "broken.docx"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("[Content_Types].xml", "<Types/>")
+        archive.writestr("_rels/.rels", "<Relationships/>")
+    result = extract_document(path)
+    assert result.status == "error"
+    assert "word/document.xml" in result.error
+    assert result.pages == ()
+
+
+def test_pptx_and_xlsx_without_slides_or_sheets_do_not_raise(tmp_path):
+    # Empty Office containers: no exception may leave extract_document.
+    pptx = tmp_path / "empty.pptx"
+    with zipfile.ZipFile(pptx, "w") as archive:
+        archive.writestr("ppt/presentation.xml", "<presentation/>")
+    xlsx = tmp_path / "empty.xlsx"
+    with zipfile.ZipFile(xlsx, "w") as archive:
+        archive.writestr("xl/workbook.xml", "<workbook/>")
+    for path in (pptx, xlsx):
+        result = extract_document(path)
+        assert result.status in {"ok", "error"}, path.name
+        assert result.pages == () or all(page.text == "" for page in result.pages), path.name

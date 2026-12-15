@@ -53,6 +53,30 @@ def _resolve_course(repository: Repository, query: str | int) -> dict[str, Any]:
     return {"found": True, "course": course}
 
 
+def _limit_syllabus_text(result: dict[str, Any], max_chars: int) -> dict[str, Any]:
+    """Cut the syllabus' ``fields`` to ``max_chars`` characters in total.
+
+    Headings keep their order; the field that crosses the limit is cut and
+    ``truncated`` becomes true, fields after it are dropped.
+    """
+    syllabus = result.get("syllabus")
+    if not syllabus:
+        return result
+    remaining = max_chars
+    kept: dict[str, str] = {}
+    truncated = False
+    for name, text in syllabus["fields"].items():
+        text = str(text)
+        if remaining <= 0:
+            truncated = True
+            break
+        if len(text) > remaining:
+            text, truncated = text[:remaining], True
+        kept[name] = text
+        remaining -= len(text)
+    return {**result, "syllabus": {**syllabus, "fields": kept, "truncated": truncated}}
+
+
 def _public_legacy(item: dict[str, Any], *, include_body: bool = False) -> dict[str, Any]:
     names = (
         "id",
@@ -84,6 +108,7 @@ def tool_get_today(settings: Settings, now: datetime | None = None) -> dict[str,
     now = now or datetime.now(JST)
     with database(settings.paths.db_path, readonly=True) as conn:
         timetable = webdata.get_timetable_today(conn, now)
+        class_changes = webdata.get_class_changes(conn, now.date(), now.date())
         actions = [_public_legacy(item) for item in webdata.get_actions(conn)]
     due_today = []
     for item in actions:
@@ -96,9 +121,16 @@ def tool_get_today(settings: Settings, now: datetime | None = None) -> dict[str,
         "date": now.date().isoformat(),
         "weekday": webdata.DOW_JP[now.weekday()],
         "timetable": timetable,
+        "class_changes": class_changes,
         "actions": actions,
         "due_today": due_today,
     }
+
+
+def tool_get_week(settings: Settings, now: datetime | None = None) -> dict[str, Any]:
+    now = now or datetime.now(JST)
+    with database(settings.paths.db_path, readonly=True) as conn:
+        return webdata.get_timetable_week(conn, now)
 
 
 def tool_get_deadlines(
@@ -229,7 +261,7 @@ def build_server(settings: Settings | None = None):
 
     @server.tool(annotations=read_only)
     def get_today() -> dict[str, Any]:
-        """今日の時間割、未完了の要対応項目、今日締切を返す。"""
+        """今日の時間割（休講・補講・教室変更を含む）、未完了の要対応項目、今日締切を返す。"""
         return tool_get_today(settings)
 
     @server.tool(annotations=read_only)
@@ -325,9 +357,8 @@ def build_server(settings: Settings | None = None):
 
     @server.tool(annotations=read_only)
     def get_week() -> dict[str, Any]:
-        """今週（月〜土）の時間割を返す。"""
-        with database(settings.paths.db_path, readonly=True) as conn:
-            return webdata.get_timetable_week(conn, datetime.now(JST))
+        """今週（月〜土）の時間割と、その週の休講・補講・教室変更を返す。"""
+        return tool_get_week(settings)
 
     @server.tool(annotations=read_only)
     def get_course(
@@ -397,6 +428,18 @@ def build_server(settings: Settings | None = None):
                 available_only=available_only, fields=fields
             )
         return {"count": len(courses), "courses": courses}
+
+    @server.tool(annotations=read_only)
+    def get_syllabus(course: str) -> dict[str, Any]:
+        """授業の公開シラバス（単位数・曜日時限・授業のテーマ・到達目標・成績評価・担当教員など）を返す。
+
+        course は授業名・授業ID・時間割コード。シラバスはうりぼーネットの履修科目一覧に出た科目だけ、
+        同期のときに 1 回だけ取得して保存する（ここでは取得しない）。まだ無ければ syllabus は null。
+        fields は max_text_chars までで切り、切ったときは truncated が true になる。
+        """
+        with database(settings.paths.db_path, readonly=True) as conn:
+            result = Repository(conn).get_syllabus(course)
+        return _limit_syllabus_text(result, settings.mcp.max_text_chars)
 
     @server.tool(annotations=read_only)
     def list_course_content(

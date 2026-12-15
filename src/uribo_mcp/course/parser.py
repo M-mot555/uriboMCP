@@ -572,7 +572,7 @@ def parse_course_page(html: str, *, idnumber: str | None = None, base_url: str =
 def _contents_field(root: Tag) -> str | None:
     """Return the value of the ``内容`` field shown on a BEEF+ detail page."""
     for header in root.select(".contents-header-txt"):
-        if "内容" not in _text(header):
+        if _text(header) != "内容":  # exact: "提出内容" is the student's own input field
             continue
         area = header.find_next_sibling(class_="contents-input-area")
         if area is None:

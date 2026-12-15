@@ -11,6 +11,8 @@ import json
 from datetime import datetime
 from pathlib import Path
 
+import pytest
+
 from uribo_mcp.config import load_settings
 from uribo_mcp.db import database
 from uribo_mcp.repository import Repository
@@ -141,6 +143,98 @@ def test_get_deadlines_handles_timezone_aware_stored_deadline(tmp_path: Path) ->
         settings, date_from="2026-12-20", date_to="2026-12-20", now=NOW
     )
     assert _titles(result["deadlines"]) == ["live"]
+
+
+URIBO_HOST = "kym22-web.ofc.kobe-u.ac.jp"
+URIBO_AUTH_ERROR = """<html><head><title>認証エラー</title>
+<script>function logout(){ location.href = "/Shibboleth.sso/Logout"; }</script></head>
+<body onload="logout();"><center>ログアウトします。</center></body></html>"""
+# A signed-in page (header logout link) that is not the notice board: no genre table.
+URIBO_NO_GENRE_TABLE = """<html><head><title>掲示板</title></head><body>
+<a id="portallogout" href="portal.do?page=logout&ssoLoginRedirect=true&ssoLogoutPage=/Shibboleth.sso/Logout">ログアウト</a>
+<p>只今メンテナンス中です。</p></body></html>"""
+URIBO_TOP = """<html><head><title>ポータル</title></head><body>
+<a id="portallogout" href="portal.do?page=logout&ssoLoginRedirect=true&ssoLogoutPage=/Shibboleth.sso/Logout">ログアウト</a>
+</body></html>"""
+
+
+class _UriboBrowser:
+    """Serves the top page, then ``notice`` for the notice board; ``top`` may be the error page."""
+
+    def __init__(self, *, top: str, notice: str) -> None:
+        self.top, self.notice = top, notice
+        self.current_url = "data:,"
+        self.page_source = ""
+
+    def set_page_load_timeout(self, seconds) -> None:
+        pass
+
+    def get(self, url: str) -> None:
+        self.current_url = url
+        self.page_source = self.notice if "_flowId=" in url else self.top
+
+    def execute_script(self, script: str) -> None:
+        pass
+
+    def add_cookie(self, cookie) -> None:
+        pass
+
+    def get_cookies(self) -> list[dict]:
+        return [{"name": "JSESSIONID", "value": "v", "domain": URIBO_HOST}]
+
+    def delete_all_cookies(self) -> None:
+        pass
+
+    def quit(self) -> None:
+        pass
+
+
+@pytest.mark.parametrize(
+    "top, notice",
+    [
+        (URIBO_TOP, URIBO_AUTH_ERROR),
+        (URIBO_AUTH_ERROR, URIBO_AUTH_ERROR),
+        (URIBO_TOP, URIBO_NO_GENRE_TABLE),
+    ],
+    ids=["notice-auth-error", "top-auth-error", "no-genre-table"],
+)
+def test_uribo_zero_guard_keeps_rows_available(tmp_path: Path, monkeypatch, top, notice) -> None:
+    """A sign-in error or a page without the genre table must not read as 0 notices."""
+    import dataclasses
+
+    from uribo_mcp import live
+    from uribo_mcp.auth import CookieVault
+    from uribo_mcp.sync import synchronize
+
+    settings = load_settings(root=tmp_path)
+    settings = dataclasses.replace(
+        settings, sync=dataclasses.replace(settings.sync, request_interval_seconds=0)
+    )
+    with database(settings.paths.db_path) as conn:
+        Repository(conn).upsert_item(
+            {
+                "source": "uribo",
+                "source_id": "keiji/4/4/100",
+                "category": "announcement",
+                "title": "掲示A",
+            }
+        )
+    CookieVault(settings.paths.credentials_dir).save(
+        "uribo", [{"name": "JSESSIONID", "value": "v", "domain": URIBO_HOST}]
+    )
+    monkeypatch.setattr(
+        live, "make_chrome_driver", lambda **kwargs: _UriboBrowser(top=top, notice=notice)
+    )
+    monkeypatch.setattr(live, "_login_once", lambda driver, start, host: None)
+
+    results = synchronize(settings, scope="uribo")
+
+    with database(settings.paths.db_path) as conn:
+        row = conn.execute(
+            "SELECT available FROM items WHERE source_id='keiji/4/4/100'"
+        ).fetchone()
+    assert row["available"] == 1
+    assert results["uribo"]["status"] == "error"
 
 
 def test_issue_23_reproduction_script_semantics(tmp_path: Path) -> None:

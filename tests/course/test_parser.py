@@ -323,6 +323,24 @@ def test_report_contents_is_read_from_the_quill_script_not_the_page_text():
     assert detail["submission_status"] == "submitted"
 
 
+def test_the_contents_fallback_reads_only_a_field_headed_exactly_naiyou():
+    html = """
+<div id="pageContents"><div id="report_view">
+  <div class="contents-detail contents-display-flex">
+    <div class="contents-header-txt"><span class="bold-txt">タイトル</span></div>
+    <div class="contents-input-area"><span>課題A</span></div></div>
+  <div class="contents-detail contents-display-flex">
+    <div class="contents-header-txt"><span class="bold-txt">提出内容</span></div>
+    <div class="contents-input-area"><span>STUDENT TEXT</span></div></div>
+</div></div>
+"""
+    detail = parse_assignment_detail(html, idnumber="C1", report_id="9")
+    assert detail["body"] is None
+
+    exact = html.replace("提出内容", "内容").replace("STUDENT TEXT", "説明の本文")
+    assert parse_assignment_detail(exact, idnumber="C1", report_id="9")["body"] == "説明の本文"
+
+
 def test_report_contents_absent_on_a_page_with_only_the_submission_text():
     detail = parse_assignment_detail(SUBMISSION_TEXT_ONLY_HTML, idnumber="C1", report_id="9")
     assert detail["body"] is None
@@ -334,6 +352,17 @@ def test_exam_answer_status_reads_only_the_state_cell():
     assert rows["test/C1/5"]["submission_status"] == "submitted"
     # A blank cell shows no state; it is not a claim that the test was not taken.
     assert rows["test/C1/6"]["submission_status"] is None
+
+
+def test_exam_rows_take_the_start_and_the_end_of_the_period_from_the_period_cell():
+    """Pins today's reading of a test row (design D3 left it unchanged): start and end of 受験可能期間."""
+    page = parse_course_page(EXAM_SURVEY_ROWS_HTML, idnumber="C1")
+    rows = {item["stable_id"]: item for item in page["contents"]}
+    answered, open_test = rows["test/C1/5"], rows["test/C1/6"]
+    assert answered["available_from"] == "2026-11-05T13:20" and answered["deadline"] == "2026-11-05T14:50"
+    assert open_test["available_from"] == "2026-11-12T13:20" and open_test["deadline"] == "2026-11-12T14:50"
+    # The end of the period is the deadline; available_until is left empty for a test row.
+    assert answered["available_until"] is None and open_test["available_until"] is None
 
 
 def test_survey_control_menu_decides_the_answer_status():

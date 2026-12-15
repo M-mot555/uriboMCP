@@ -487,7 +487,8 @@ def test_cli_prints_json_and_returns_the_exit_code(monkeypatch, capsys):
     code = cli.main(["update", "--check"])
     assert code == 2
     payload = json.loads(capsys.readouterr().out)
-    assert payload["status"] == "refused" and payload["root"] == "/x"
+    # The CLI prints str(Path); that is "\\x" on Windows, so compare with the same conversion.
+    assert payload["status"] == "refused" and payload["root"] == str(Path("/x"))
     assert seen["check"] is True
 
 
@@ -507,4 +508,43 @@ def test_cli_update_passes_config_to_doctor_and_locates_the_lock(monkeypatch, ca
     assert seen["doctor_args"] == ["--config", str(config), "--root", str(tmp_path)]
     assert seen["lock"] == tmp_path / "d" / "sync.lock"
     assert seen["check"] is False
+    capsys.readouterr()
+
+
+def test_cli_update_without_root_uses_the_found_install_for_the_lock_and_the_relative_config(
+    monkeypatch, capsys, tmp_path
+):
+    """From outside the checkout, `update` locks the install's sync.lock, not <cwd>/data/sync.lock."""
+    from uribo_mcp import update as update_module
+
+    install = tmp_path / "install"
+    install.mkdir()
+    (install / "config.local.toml").write_text(
+        f'[paths]\ndata_dir = "{(tmp_path / "install-data").as_posix()}"\n', encoding="utf-8"
+    )
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "my.toml").write_text(
+        f'[paths]\ndata_dir = "{(tmp_path / "my-data").as_posix()}"\n', encoding="utf-8"
+    )
+    monkeypatch.chdir(elsewhere)
+    monkeypatch.delenv("URIBO_MCP_CONFIG", raising=False)
+    monkeypatch.setattr(update_module, "find_install_root", lambda start: install)
+    seen = {}
+
+    def fake(**kwargs):
+        seen.update(kwargs, lock=kwargs["lock_path"]())
+        return UpdateResult(status="up_to_date")
+
+    monkeypatch.setattr(update_module, "run_update", fake)
+
+    assert cli.main(["update"]) == 0
+    assert seen["lock"] == (tmp_path / "install-data" / "sync.lock").resolve()
+    assert seen["doctor_args"] == []
+    assert sorted(path.name for path in elsewhere.iterdir()) == ["my.toml"]  # no data/, exports/, credentials/
+
+    assert cli.main(["--config", "my.toml", "update"]) == 0
+    assert seen["lock"] == (tmp_path / "my-data" / "sync.lock").resolve()
+    assert seen["doctor_args"] == ["--config", str((elsewhere / "my.toml").resolve())]
+    assert sorted(path.name for path in elsewhere.iterdir()) == ["my.toml"]
     capsys.readouterr()

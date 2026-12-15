@@ -229,6 +229,11 @@ def test_course_header_missing_keeps_the_previous_year_and_term(tmp_path: Path) 
     with database(settings.paths.db_path) as connection:
         _sync(settings, connection, HEADER_PAGE)
         first = _course_row(connection)
+        # The first sync really stored the header values; otherwise "second == first" below
+        # would also hold for a build that never stores anything (None == None).
+        assert first["academic_year"] == 2026 and first["term"] == "後期"
+        assert first["course_code"] == "3X099"
+        assert first["schedule_text"] == "木曜日 3 限"
 
         _sync(settings, connection, NO_HEADER_PAGE, known_name="時間割の科目名")
         after = _course_row(connection)

@@ -103,6 +103,46 @@ def _chunks(
     return tuple(chunks)
 
 
+class _ZipBudget:
+    """Reads parts of one Office file and stops at ``limit`` bytes of expanded data in total.
+
+    ``max_bytes`` bounds the file on disk, but a zip entry can expand a thousandfold, so the
+    bytes are counted as they come out of the stream.  No single entry may exceed the limit
+    either, and what one entry takes is not left for the next.  An entry that declares a
+    larger size is refused without reading it.
+    """
+
+    def __init__(self, archive: zipfile.ZipFile, limit: int) -> None:
+        self.archive = archive
+        self.limit = limit
+        self.remaining = limit
+
+    def read(self, name: str) -> bytes:
+        try:
+            declared = self.archive.getinfo(name).file_size
+        except KeyError:
+            raise ValueError(f"{name} is missing from the file") from None
+        if declared > min(self.limit, self.remaining):
+            raise ValueError(self._message(name))
+        with self.archive.open(name) as handle:
+            data = handle.read(self.remaining + 1)
+        if len(data) > self.remaining:
+            raise ValueError(self._message(name))
+        self.remaining -= len(data)
+        _refuse_doctype(name, data)
+        return data
+
+    def _message(self, name: str) -> str:
+        return f"size_limit_exceeded: {name} expands past {self.limit} bytes in total"
+
+
+def _refuse_doctype(name: str, data: bytes) -> None:
+    """Office XML has no DTD; one that declares entities is how XML expansion attacks are written."""
+    probe = data.replace(b"\x00", b"") if b"\x00" in data[:4] else data  # UTF-16 spells it with NULs
+    if b"<!DOCTYPE" in probe:
+        raise ValueError(f"{name} contains a DOCTYPE, which is not read")
+
+
 def _xml_text(data: bytes) -> str:
     try:
         root = ElementTree.fromstring(data)
@@ -111,19 +151,20 @@ def _xml_text(data: bytes) -> str:
     return " ".join(text.strip() for text in root.itertext() if text and text.strip())
 
 
-def _read_docx(path: Path, max_pages: int) -> list[DocumentPage]:
+def _read_docx(path: Path, max_pages: int, max_bytes: int) -> list[DocumentPage]:
     with zipfile.ZipFile(path) as archive:
-        text = _xml_text(archive.read("word/document.xml"))
+        text = _xml_text(_ZipBudget(archive, max_bytes).read("word/document.xml"))
     return [DocumentPage(1, text)] if text else []
 
 
-def _read_pptx(path: Path, max_pages: int) -> list[DocumentPage]:
+def _read_pptx(path: Path, max_pages: int, max_bytes: int) -> list[DocumentPage]:
     with zipfile.ZipFile(path) as archive:
+        budget = _ZipBudget(archive, max_bytes)
         names = sorted(
             (name for name in archive.namelist() if re.fullmatch(r"ppt/slides/slide\d+\.xml", name)),
             key=lambda name: int(re.search(r"\d+", name).group()),
         )
-        return [DocumentPage(index + 1, _xml_text(archive.read(name))) for index, name in enumerate(names[:max_pages])]
+        return [DocumentPage(index + 1, _xml_text(budget.read(name))) for index, name in enumerate(names[:max_pages])]
 
 
 def _entry_text(node) -> str:
@@ -169,18 +210,19 @@ def _cell_text(cell, shared: list[str]) -> str:
     return value
 
 
-def _read_xlsx(path: Path, max_pages: int) -> list[DocumentPage]:
+def _read_xlsx(path: Path, max_pages: int, max_bytes: int) -> list[DocumentPage]:
     with zipfile.ZipFile(path) as archive:
+        budget = _ZipBudget(archive, max_bytes)
         shared: list[str] = []
         if "xl/sharedStrings.xml" in archive.namelist():
-            shared = _shared_strings(archive.read("xl/sharedStrings.xml"))
+            shared = _shared_strings(budget.read("xl/sharedStrings.xml"))
         names = sorted(
             (name for name in archive.namelist() if re.fullmatch(r"xl/worksheets/sheet\d+\.xml", name)),
             key=lambda name: int(re.search(r"\d+", name).group()),
         )
         pages: list[DocumentPage] = []
         for index, name in enumerate(names[:max_pages]):
-            root = ElementTree.fromstring(archive.read(name))
+            root = ElementTree.fromstring(budget.read(name))
             rows = []
             for row in root.findall("{*}sheetData/{*}row"):
                 values = [_cell_text(cell, shared) for cell in row.findall("{*}c")]
@@ -317,11 +359,11 @@ def extract_document(
                 status = "password_required" if error == "password_required" else "error"
                 return DocumentResult(status, digest, media_type, error=error)
         elif suffix == ".docx":
-            pages = _read_docx(file_path, limits.max_pages)
+            pages = _read_docx(file_path, limits.max_pages, limits.max_bytes)
         elif suffix == ".pptx":
-            pages = _read_pptx(file_path, limits.max_pages)
+            pages = _read_pptx(file_path, limits.max_pages, limits.max_bytes)
         elif suffix == ".xlsx":
-            pages = _read_xlsx(file_path, limits.max_pages)
+            pages = _read_xlsx(file_path, limits.max_pages, limits.max_bytes)
         elif suffix in _TEXT_SUFFIXES:
             pages = _read_text(file_path)
         elif suffix == _NOTEBOOK_SUFFIX:

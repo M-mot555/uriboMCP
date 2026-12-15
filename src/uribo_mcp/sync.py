@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -455,15 +455,299 @@ def _sync_pdf_calendar(settings: Settings) -> dict[str, Any]:
 
 
 def _sync_uribo(settings: Settings) -> dict[str, Any]:
-    from uribo_mcp.legacy.uribo import parse_keiji_list
-    from uribo_mcp.live import fetch_uribo_html
+    """Uribo-net notices: every genre list, hiding rows only after a full read.
 
-    return _upsert_snapshot(
-        settings,
-        source="uribo",
-        items=parse_keiji_list(fetch_uribo_html(settings)),
-        mark_missing=True,
+    A sign-in error or a start screen without the genre table raises before
+    anything is written.  Rows are marked unavailable only when every genre
+    with notices was read in full, and only rows under ``keiji/`` (other
+    Uribo-net rows such as class changes are owned by other screens).  A genre
+    that failed is reported as an error after the rows that were read are
+    stored; a genre that merely read fewer rows than shown leaves
+    ``complete: false`` with status ok.
+    """
+    from uribo_mcp.legacy.uribo import KEIJI_PREFIX, UriboPageError, collect_keiji
+    from uribo_mcp.live import fetch_uribo_pages
+
+    pages = fetch_uribo_pages(settings)
+    errors: list[str] = []
+    result: dict[str, Any]
+    if pages.keiji_top:
+        snapshot = collect_keiji(pages.keiji_top, pages.keiji_genres)
+        failures = [*pages.failures, *snapshot.failures]
+        complete = snapshot.complete and not failures
+        with database(settings.paths.db_path) as conn:
+            repository = Repository(conn)
+            result = ingest_items(repository, snapshot.items)
+            result["unavailable"] = (
+                repository.mark_items_missing(
+                    source="uribo",
+                    seen_source_ids=result["seen_source_ids"],
+                    source_id_prefixes=(KEIJI_PREFIX,),
+                )
+                if complete
+                else 0
+            )
+            result.pop("seen_source_ids", None)
+        result["complete"] = complete
+        if snapshot.shortfalls:
+            result["shortfalls"] = snapshot.shortfalls
+    else:  # the notice-board start screen failed: no notice row is touched
+        failures = list(pages.failures) or ["keiji: the notice-board start screen was not read"]
+        result = {"created": 0, "updated": 0, "unchanged": 0, "unavailable": 0, "complete": False}
+    errors.extend(failures)
+    result["class_sessions"] = _store_class_sessions(settings, pages, errors)
+    seen_courses: list[tuple[int, str, str]] = []
+    result["registered_courses"] = _store_registered_courses(
+        settings, pages, errors, seen=seen_courses
     )
+    # Last, so that a syllabus problem never keeps the Uribo-net data above from being stored.
+    result["syllabi"] = _fetch_syllabi(settings, seen_courses)
+    if errors:
+        raise UriboPageError("; ".join(errors))
+    return result
+
+
+def _now_jst_text() -> str:
+    """Local (JST) time as stored in ``published_at`` of Uribo-net rows."""
+    jst = timezone(timedelta(hours=9))
+    return datetime.now(jst).replace(tzinfo=None, microsecond=0).isoformat()
+
+
+def _store_class_sessions(settings: Settings, pages, errors: list[str]) -> dict[str, Any]:
+    """Replace ``class_sessions`` week by week and mirror changes into ``items``.
+
+    Only weeks whose page parsed are touched (design H5b): their date range is
+    deleted and re-inserted in one transaction, cells that are not ``kaiko``
+    are upserted as ``class_change`` items (keeping the first ``published_at``),
+    and ``kyuko/{YYYYMMDD}/`` rows of those dates that were not seen again
+    (a cancellation that was withdrawn) become unavailable.  A cell whose status is
+    none of the five known ones is stored nowhere; ``unknown_status`` counts it.
+    """
+    from uribo_mcp.legacy.uribo import (
+        KYUKO_PREFIX,
+        UriboPageError,
+        class_change_item,
+        parse_kyuko_week,
+    )
+
+    errors.extend(pages.kyuko_failures)
+    weeks = []
+    for index, html in enumerate(pages.kyuko_weeks):
+        try:
+            weeks.append(parse_kyuko_week(html))
+        except UriboPageError as exc:
+            errors.append(f"kyuko week {index + 1}: {exc}")
+    summary = {
+        "weeks": [],
+        "sessions": 0,
+        "created": 0,
+        "updated": 0,
+        "unchanged": 0,
+        "unavailable": 0,
+        "unknown_status": 0,
+    }
+    if not weeks:
+        return summary
+    fetched_at = utc_now()
+    with database(settings.paths.db_path) as conn:
+        repository = Repository(conn)
+        for week in weeks:
+            dates = week.dates
+            with conn:  # DELETE then INSERT of this week in one transaction
+                conn.execute(
+                    "DELETE FROM class_sessions WHERE date BETWEEN ? AND ?", (dates[0], dates[-1])
+                )
+                conn.executemany(
+                    """INSERT OR REPLACE INTO class_sessions(date, period, course_code, status,
+                           room, course_name, instructors_json, fetched_at)
+                       VALUES (?,?,?,?,?,?,?,?)""",
+                    [
+                        (
+                            s["date"],
+                            s["period"],
+                            s["course_code"],
+                            s["status"],
+                            s["room"],
+                            s["course_name"],
+                            canonical_json(s["instructors"]),
+                            fetched_at,
+                        )
+                        for s in week.sessions
+                    ],
+                )
+            items = []
+            for session in week.sessions:
+                if session["status"] == "kaiko":
+                    continue
+                item = class_change_item(session, published_at=None)
+                existing = conn.execute(
+                    "SELECT published_at FROM items WHERE source='uribo' AND source_id=?",
+                    (item["source_id"],),
+                ).fetchone()
+                item["published_at"] = (
+                    existing["published_at"] if existing and existing["published_at"] else _now_jst_text()
+                )
+                items.append(item)
+            counts = ingest_items(repository, items)
+            unavailable = repository.mark_items_missing(
+                source="uribo",
+                seen_source_ids=counts["seen_source_ids"],
+                source_id_prefixes=tuple(
+                    f"{KYUKO_PREFIX}{day.replace('-', '')}/" for day in dates
+                ),
+            )
+            summary["weeks"].append(week.monday)
+            summary["sessions"] += len(week.sessions)
+            summary["unknown_status"] += week.unknown_status
+            for key in ("created", "updated", "unchanged"):
+                summary[key] += counts[key]
+            summary["unavailable"] += unavailable
+    return summary
+
+
+def _store_registered_courses(
+    settings: Settings,
+    pages,
+    errors: list[str],
+    *,
+    seen: list[tuple[int, str, str]] | None = None,
+) -> dict[str, Any]:
+    """Upsert the portfolio's registered courses; rows are never deleted here.
+
+    The keys ``(academic_year, shozoku_code, course_code)`` read in this fetch are
+    appended to ``seen``: rows of earlier terms that stay in the table are not in it.
+    """
+    from uribo_mcp.legacy.uribo import UriboPageError, parse_portfolio
+
+    errors.extend(pages.portfolio_failures)
+    if pages.portfolio is None:
+        return {"seen": 0}
+    try:
+        portfolio = parse_portfolio(pages.portfolio)
+    except UriboPageError as exc:
+        errors.append(str(exc))
+        return {"seen": 0}
+    now = utc_now()
+    with database(settings.paths.db_path) as conn:
+        with conn:
+            conn.executemany(
+                """INSERT INTO registered_courses(academic_year, shozoku_code, course_code,
+                       course_name, schedule_text, term_label, last_seen_at)
+                   VALUES (?,?,?,?,?,?,?)
+                   ON CONFLICT(academic_year, shozoku_code, course_code) DO UPDATE SET
+                       course_name=excluded.course_name,
+                       schedule_text=excluded.schedule_text,
+                       term_label=excluded.term_label,
+                       last_seen_at=excluded.last_seen_at""",
+                [
+                    (
+                        c["academic_year"],
+                        c["shozoku_code"],
+                        c["course_code"],
+                        c["course_name"],
+                        c["schedule_text"],
+                        c["term_label"],
+                        now,
+                    )
+                    for c in portfolio.courses
+                ],
+            )
+    if seen is not None:
+        seen.extend(
+            (c["academic_year"], c["shozoku_code"], c["course_code"]) for c in portfolio.courses
+        )
+    return {"seen": len(portfolio.courses), "term_label": portfolio.term_label}
+
+
+def _syllabus_session():
+    """The session public syllabus pages are fetched with (no cookie, no sign-in)."""
+    from uribo_mcp.legacy.syllabus import new_session
+
+    return new_session()
+
+
+def _syllabus_pause(settings: Settings) -> None:
+    time.sleep(settings.sync.request_interval_seconds)
+
+
+# The only answers that settle a course: the page, or "there is no page".
+SETTLED_SYLLABUS_STATUSES = (200, 404)
+
+
+def _fetch_syllabi(settings: Settings, keys: list[tuple[int, str, str]]) -> dict[str, Any]:
+    """Fetch the public syllabus of each course seen in this sync that has none yet (D11).
+
+    Only an answer about the page settles a course: HTTP 200 (stored with its fields)
+    and 404 (stored as "no page") are stored and the key is never requested again.
+    Any other status (5xx, a redirect, 403, ...) says nothing about the page, so
+    nothing is stored and the course is asked again at the next sync; it is counted
+    in ``retry_later``.  At most ``MAX_SYLLABUS_REQUESTS`` pages per sync (retried
+    ones included), ``request_interval_seconds`` apart, never with a cookie.
+    A network error stores nothing (the course is retried next time) and ends the
+    batch.  Nothing here raises for a syllabus problem: the sync status is unaffected.
+    """
+    import requests
+
+    from uribo_mcp.legacy.syllabus import (
+        MAX_SYLLABUS_REQUESTS,
+        fetch_syllabus,
+        parse_syllabus,
+        valid_key,
+    )
+
+    summary: dict[str, Any] = {
+        "fetched": 0,
+        "ok": 0,
+        "http_errors": 0,
+        "retry_later": 0,
+        "pending": 0,
+        "network_error": None,
+    }
+    unique = list(dict.fromkeys(key for key in keys if valid_key(*key)))
+    if not unique:
+        return summary
+    with database(settings.paths.db_path) as conn:
+        known = {
+            (r["academic_year"], r["shozoku_code"], r["course_code"])
+            for r in conn.execute("SELECT academic_year, shozoku_code, course_code FROM syllabi")
+        }
+    todo = [key for key in unique if key not in known]
+    batch = todo[:MAX_SYLLABUS_REQUESTS]
+    summary["pending"] = len(todo) - len(batch)
+    if not batch:
+        return summary
+    session = _syllabus_session()
+    for position, (year, shozoku, code) in enumerate(batch):
+        _syllabus_pause(settings)
+        try:
+            fetched = fetch_syllabus(session, year, shozoku, code)
+        except requests.RequestException as exc:
+            summary["network_error"] = type(exc).__name__
+            summary["pending"] += len(batch) - position
+            break
+        if fetched.http_status not in SETTLED_SYLLABUS_STATUSES:
+            summary["retry_later"] += 1  # nothing is stored: the next sync asks again
+            continue
+        parsed = parse_syllabus(fetched.content) if fetched.content is not None else None
+        with database(settings.paths.db_path) as conn, conn:
+            conn.execute(
+                """INSERT OR IGNORE INTO syllabi(academic_year, shozoku_code, course_code, url,
+                       http_status, fetched_at, last_updated, fields_json)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                (
+                    year,
+                    shozoku,
+                    code,
+                    fetched.url,
+                    fetched.http_status,
+                    utc_now(),
+                    parsed.last_updated if parsed else None,
+                    canonical_json(parsed.to_json_value() if parsed else {}),
+                ),
+            )
+        summary["fetched"] += 1
+        summary["ok" if fetched.http_status == 200 else "http_errors"] += 1
+    return summary
 
 
 def _sync_mail(settings: Settings) -> dict[str, Any]:

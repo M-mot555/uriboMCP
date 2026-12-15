@@ -65,4 +65,5 @@ def is_actionable_open(category: str | None, is_done: Any, deadline: str | None,
 CATEGORY_LABELS = {
     "assignment": "課題", "test": "テスト", "survey": "アンケート", "event": "行事",
     "announcement": "お知らせ", "material": "教材", "news": "ニュース",
+    "class_change": "休講・補講",
 }

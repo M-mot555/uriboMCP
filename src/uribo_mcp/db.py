@@ -228,9 +228,48 @@ CREATE TABLE IF NOT EXISTS schema_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+-- v2: Uribo-net class cancellations (one row per timetable cell) and the
+-- registered-course list of the class portfolio.
+CREATE TABLE IF NOT EXISTS class_sessions (
+    date TEXT NOT NULL,
+    period INTEGER NOT NULL,
+    course_code TEXT NOT NULL,
+    status TEXT NOT NULL,
+    room TEXT,
+    course_name TEXT,
+    instructors_json TEXT NOT NULL DEFAULT '[]',
+    fetched_at TEXT,
+    PRIMARY KEY(date, period, course_code)
+);
+
+CREATE TABLE IF NOT EXISTS registered_courses (
+    academic_year INTEGER NOT NULL,
+    shozoku_code TEXT NOT NULL,
+    course_code TEXT NOT NULL,
+    course_name TEXT,
+    schedule_text TEXT,
+    term_label TEXT,
+    last_seen_at TEXT,
+    PRIMARY KEY(academic_year, shozoku_code, course_code)
+);
+
+-- v3: public syllabus pages, one row per course and term, written whether or not
+-- the page existed (http_status) so that a page is requested only once.
+CREATE TABLE IF NOT EXISTS syllabi (
+    academic_year INTEGER NOT NULL,
+    shozoku_code TEXT NOT NULL,
+    course_code TEXT NOT NULL,
+    url TEXT,
+    http_status INTEGER,
+    fetched_at TEXT,
+    last_updated TEXT,
+    fields_json TEXT NOT NULL DEFAULT '{}',
+    PRIMARY KEY(academic_year, shozoku_code, course_code)
+);
 """
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 3
 
 # Readers never wait on the WAL writer, so a short timeout only bounds abnormal cases.
 READ_BUSY_TIMEOUT_S = 5
@@ -362,7 +401,8 @@ def initialize(conn: sqlite3.Connection) -> None:
         conn.execute(
             "UPDATE items SET updated_at = COALESCE(updated_at, created_at, datetime('now'))"
         )
-    if schema_version(conn) != SCHEMA_VERSION:
+    current = schema_version(conn)
+    if current is None or current < SCHEMA_VERSION:  # never lower the version a newer release stored
         conn.execute(
             "INSERT INTO schema_meta(key, value) VALUES('schema_version', ?) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",

@@ -106,9 +106,10 @@ def _parser() -> argparse.ArgumentParser:
         description=(
             "Shows what would be removed and how much space it frees. Only cache files that "
             "no attachment refers to and that are byte-identical to a referenced file are "
-            "deleted; course material is never deleted automatically. With none of "
-            "--orphans/--logs/--history the three are selected (--vacuum is always explicit). "
-            "--apply takes sync.lock and exits 2 while a sync is running."
+            "deleted; course material is never deleted automatically. Without --apply, "
+            "none of --orphans/--logs/--history shows the plan of all three (--vacuum is "
+            "always explicit). --apply needs at least one of them or --vacuum: without one it "
+            "changes nothing and exits 2. --apply takes sync.lock and exits 2 while a sync is running."
         ),
     )
     prune.add_argument("--orphans", action="store_true", help="orphan cache files identical to a kept file")
@@ -122,6 +123,37 @@ def _parser() -> argparse.ArgumentParser:
     )
     prune.add_argument("--vacuum", action="store_true", help="VACUUM the database afterwards and show sizes")
     prune.add_argument("--apply", action="store_true", help="actually do it (default: only show the plan)")
+
+    archive = storage_commands.add_parser(
+        "archive",
+        help="move the material of old, no-longer-synced courses to another folder",
+        description=(
+            "Moves (copy, sha256 check, repoint, remove the original) the cache files of courses that "
+            "are no longer synced (available=0) and whose term is before --before. A course whose "
+            "term is unknown, or newer than the cut-off, is left alone. Extracted text stays in the "
+            "database, so search and read_document keep working. Nothing changes without --apply; "
+            "--apply takes sync.lock and exits 2 while a sync is running. `storage restore` undoes it."
+        ),
+    )
+    archive.add_argument(
+        "--before",
+        required=True,
+        metavar="YYYY{H1|H2}",
+        help="terms strictly before this one are moved: 2025H2 keeps 2025 後期 and later",
+    )
+    archive.add_argument("--to", required=True, type=Path, metavar="DIR", help="destination folder (outside the cache)")
+    archive.add_argument("--apply", action="store_true", help="actually do it (default: only show the plan)")
+
+    restore = storage_commands.add_parser(
+        "restore",
+        help="bring archived material back to its original path",
+        description=(
+            "Reads DIR/archive-manifest.json (written by `storage archive`) and puts every file back "
+            "where it was, after checking its sha256. Nothing changes without --apply."
+        ),
+    )
+    restore.add_argument("--from", dest="source", required=True, type=Path, metavar="DIR", help="the archive folder")
+    restore.add_argument("--apply", action="store_true", help="actually do it (default: only show the plan)")
     return parser
 
 
@@ -208,14 +240,25 @@ def run_setup(args) -> int:
 
 def run_update_command(args) -> int:
     """Print the JSON result of `update`; the exit code is the result's (0/1/2/3)."""
-    from uribo_mcp.update import run_update
+    from uribo_mcp.update import Environment, find_install_root, run_update
+
+    # Without --root the settings must come from the install `update` found, not from the working directory:
+    # that is where the running sync holds sync.lock (and where config.local.toml is).
+    explicit_root = args.root.resolve() if args.root else None
+    install_root = explicit_root or find_install_root(Environment().start)
+    # `doctor` runs inside the install, so a relative --config is made absolute here (against --root, or the
+    # working directory, as every other command reads it).
+    config = None
+    if args.config:
+        config = Path(args.config).expanduser()
+        config = (config if config.is_absolute() else (explicit_root or Path.cwd()) / config).resolve()
 
     def lock_path() -> Path:
-        return _settings(args).paths.lock_path
+        return load_settings(config, root=install_root).paths.lock_path
 
     passthrough: list[str] = []
-    if args.config:
-        passthrough += ["--config", str(args.config)]
+    if config is not None:
+        passthrough += ["--config", str(config)]
     if args.root:
         passthrough += ["--root", str(args.root)]
     result = run_update(check=args.check, lock_path=lock_path, doctor_args=passthrough)
@@ -224,10 +267,18 @@ def run_update_command(args) -> int:
 
 
 def run_storage_command(args) -> int:
-    """`storage` prints sizes (exit 0); `storage prune` prints a plan or its result (0 / 1 / 2)."""
+    """`storage` prints sizes (exit 0); `prune`, `archive` and `restore` print a plan or their result (0 / 1 / 2)."""
     from uribo_mcp import storage
 
     settings = _settings(args)
+    if args.storage_command == "archive":
+        payload, code = storage.archive(settings, before=args.before, to=args.to, apply=args.apply)
+        _print(payload)
+        return code
+    if args.storage_command == "restore":
+        payload, code = storage.restore(settings, source=args.source, apply=args.apply)
+        _print(payload)
+        return code
     if args.storage_command == "prune":
         payload, code = storage.prune(
             settings,

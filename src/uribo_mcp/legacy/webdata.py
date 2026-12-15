@@ -6,8 +6,10 @@ connection.  The host schema only needs the legacy ``items``, ``timetable``,
 """
 from __future__ import annotations
 
+import json
+import sqlite3
 from collections.abc import Iterable
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from uribo_mcp.config import DEFAULT_FRESHNESS_HOURS
@@ -101,18 +103,104 @@ def filter_categories(conn) -> list[dict[str, str]]:
     return [category_meta(row[0]) | {"category": row[0]} for row in conn.execute("SELECT DISTINCT category FROM items ORDER BY category")]
 
 
+def _period_start(period: int) -> str | None:
+    return next((p["start"] for p in PERIODS if p["p"] == period), None)
+
+
+def _class_sessions(conn, first: date, last: date) -> list:
+    """Uribo-net class-cancellation cells between two dates (inclusive)."""
+    try:
+        return conn.execute(
+            "SELECT * FROM class_sessions WHERE date BETWEEN ? AND ? ORDER BY date, period, course_code",
+            (first.isoformat(), last.isoformat()),
+        ).fetchall()
+    except sqlite3.OperationalError:  # a database without the v2 tables
+        return []
+
+
+def _timetable_code(idnumber: str | None) -> str | None:
+    """Timetable code inside a BEEF+ idnumber (characters 5-9, e.g. 3X999)."""
+    text = str(idnumber or "")
+    return text[4:9] if len(text) >= 9 else None
+
+
+def _session_for(sessions: list, day: date, period: int, idnumber: str | None):
+    """The class_sessions cell of a timetable slot: same date and code, same period first."""
+    code = _timetable_code(idnumber)
+    if not code:
+        return None
+    candidates = [s for s in sessions if s["date"] == day.isoformat() and s["course_code"] == code]
+    same_period = [s for s in candidates if s["period"] == period]
+    return (same_period or candidates or [None])[0]
+
+
+def class_change_entries(sessions: list) -> list[dict]:
+    """Cells whose status is not kaiko, as listed in get_today/get_week ``class_changes``."""
+    from .uribo import KYUKO_LABELS
+
+    out = []
+    for s in sessions:
+        if s["status"] == "kaiko":
+            continue
+        day = date.fromisoformat(s["date"])
+        try:
+            instructors = json.loads(s["instructors_json"] or "[]")
+        except ValueError:
+            instructors = []
+        out.append({
+            "date": s["date"], "weekday": DOW_JP[day.weekday()], "period": s["period"],
+            "start": _period_start(s["period"]), "course_code": s["course_code"],
+            "course_name": s["course_name"], "status": s["status"],
+            "status_label": KYUKO_LABELS.get(s["status"], s["status"]), "room": s["room"],
+            "instructors": instructors,
+        })
+    return out
+
+
+def get_class_changes(conn, first: date, last: date) -> list[dict]:
+    return class_change_entries(_class_sessions(conn, first, last))
+
+
 def get_timetable_today(conn, now: datetime) -> list[dict]:
-    dow = now.weekday() + 1; rows = conn.execute("SELECT period, course_name, room FROM timetable WHERE day_of_week=? ORDER BY period", (dow,)).fetchall()
-    return [{"period": row["period"], "start": next((p["start"] for p in PERIODS if p["p"] == row["period"]), None), "course_name": row["course_name"], "course_names": [row["course_name"]], "room": row["room"], "has_class": True} for row in rows]
+    """Today's timetable; ``room`` falls back to Uribo-net's class_sessions when empty.
+
+    ``status`` is the class_sessions status of the slot (``kaiko``, ``kyuko``,
+    ``hoko``, ``kyoshitsu``, ``jishu``) or ``None`` when Uribo-net has no cell.
+    """
+    today = now.date()
+    dow = now.weekday() + 1; rows = conn.execute("SELECT period, course_name, room, idnumber FROM timetable WHERE day_of_week=? ORDER BY period", (dow,)).fetchall()
+    sessions = _class_sessions(conn, today, today)
+    out = []
+    for row in rows:
+        session = _session_for(sessions, today, row["period"], row["idnumber"])
+        room = row["room"] or (session["room"] if session else None)
+        out.append({"period": row["period"], "start": _period_start(row["period"]), "course_name": row["course_name"], "course_names": [row["course_name"]], "room": room, "has_class": True, "status": session["status"] if session else None})
+    return out
 
 
 def get_timetable_week(conn, now: datetime) -> dict[str, Any]:
+    """This week's grid (Mon-Sat) plus ``class_changes`` for Mon-Sun.
+
+    A cell's ``room`` falls back to class_sessions when the timetable has none,
+    and ``state`` names the class_sessions status when it is not ``kaiko``.
+    ``class_changes`` also lists make-up classes in slots the timetable leaves
+    empty, which no cell shows.
+    """
     monday = now.date() - timedelta(days=now.weekday())
     days = [{"dow": DOW_JP[i], "date_label": f"{(monday + timedelta(days=i)).month}/{(monday + timedelta(days=i)).day}", "is_today": monday + timedelta(days=i) == now.date(), "dow_num": i + 1} for i in range(6)]
     rows = conn.execute("SELECT day_of_week,period,course_name,room,idnumber FROM timetable ORDER BY day_of_week,period").fetchall()
     lookup = {(r["day_of_week"], r["period"]): r for r in rows}
-    grid = [{"period": p["p"], "start": p["start"], "cells": [{"has_class": (r := lookup.get((d["dow_num"], p["p"]))) is not None, "course_name": r["course_name"] if r else None, "course_names": [r["course_name"]] if r else [], "room": r["room"] if r else None, "is_today": d["is_today"], "state": "", "badge": None, "has_note": False, "note_preview": None} for d in days]} for p in PERIODS]
-    return {"days": days, "grid": grid, "class_count": len(lookup)}
+    sessions = _class_sessions(conn, monday, monday + timedelta(days=6))
+
+    def cell(d: dict, period: int) -> dict:
+        r = lookup.get((d["dow_num"], period))
+        session = _session_for(sessions, monday + timedelta(days=d["dow_num"] - 1), period, r["idnumber"]) if r else None
+        room = (r["room"] or (session["room"] if session else None)) if r else None
+        state = session["status"] if session and session["status"] != "kaiko" else ""
+        return {"has_class": r is not None, "course_name": r["course_name"] if r else None, "course_names": [r["course_name"]] if r else [], "room": room, "is_today": d["is_today"], "state": state, "badge": None, "has_note": False, "note_preview": None}
+
+    grid = [{"period": p["p"], "start": p["start"], "cells": [cell(d, p["p"]) for d in days]} for p in PERIODS]
+    return {"days": days, "grid": grid, "class_count": len(lookup), "class_changes": class_change_entries(sessions)}
 
 
 def get_preference(conn, key: str, default: str | None = None) -> str | None:

@@ -302,6 +302,32 @@ def dpapi_unprotect(data: bytes) -> bytes:
         kernel32.LocalFree(out_blob.pbData)
 
 
+def unique_cookies(cookies: list[dict], host: str) -> list[dict]:
+    """One cookie per name and path for ``host``, as a host-only cookie.
+
+    A cookie of ``host`` or ``.host`` comes back with ``domain`` set to
+    ``host`` (no leading dot), the form Chrome reports for a host-only
+    cookie; the caller restores it without a domain so it stays host-only,
+    like the server set it.  When both forms of one name were saved (vaults
+    written before this function existed), the host-only one wins: it is the
+    one the server set last.  Cookies of other domains are kept as they are.
+    """
+    host = host.lower()
+    chosen: dict[tuple[str, str], tuple[bool, dict]] = {}
+    others: list[dict] = []
+    for raw in cookies:
+        domain = str(raw.get("domain") or "").lower()
+        if domain.lstrip(".") != host:
+            others.append(raw)
+            continue
+        host_only = not domain.startswith(".")
+        key = (str(raw.get("name", "")), str(raw.get("path") or "/"))
+        previous = chosen.get(key)
+        if previous is None or host_only or not previous[0]:
+            chosen[key] = (host_only, {**raw, "domain": host})
+    return [cookie for _, cookie in chosen.values()] + others
+
+
 class CookieVault:
     """DPAPI-encrypted JSON cookie files.
 

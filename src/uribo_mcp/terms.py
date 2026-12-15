@@ -6,7 +6,8 @@ a guess stored as fact would stay wrong for courses that are no longer synced.
 Order of evidence:
 
 1. ``courses.academic_year`` / ``courses.term`` (the BEEF+ heading, Moodle).
-2. The public syllabus' 開講区分 (not available yet; added with the syllabus work).
+2. The public syllabus' 開講区分, passed in as ``syllabus_term`` when the caller joined
+   ``syllabi`` to the course.  It is read from a page, so it is not ``term_estimated``.
 3. The BEEF+ ``idnumber``.  Only the 13-character shape ``YYYY`` + 5 alphanumerics
    (a timetable code, usually containing a letter) + 4 digits is read; anything else
    (``2026_3X004``, ``99992025-100``, ``26``, Moodle and venture ids) has no term.
@@ -43,7 +44,7 @@ class EffectiveTerm:
     academic_year: int | None
     term: str | None
     term_estimated: bool
-    source: str | None  # "course" | "idnumber" | None
+    source: str | None  # "course" | "syllabus" | "idnumber" | None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -85,6 +86,12 @@ def effective_term(course: Mapping[str, Any] | Any) -> EffectiveTerm:
     term = term.strip() if isinstance(term, str) else None
     if term:
         return EffectiveTerm(year, term, False, "course")
+    # The syllabus' 開講区分 (joined in by the reader as ``syllabus_term``) is read from a
+    # page, not guessed, so it is not marked estimated.
+    syllabus_term = _field(course, "syllabus_term")
+    syllabus_term = syllabus_term.strip() if isinstance(syllabus_term, str) else None
+    if syllabus_term:
+        return EffectiveTerm(year, syllabus_term, False, "syllabus")
     guessed = term_from_idnumber(_field(course, "idnumber"))
     if guessed is not None:
         return EffectiveTerm(year if year is not None else guessed[0], guessed[1], True, "idnumber")
