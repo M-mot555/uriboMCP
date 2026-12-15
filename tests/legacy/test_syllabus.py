@@ -362,3 +362,31 @@ def test_a_key_that_is_not_safe_for_a_url_is_never_requested(harness) -> None:
     harness.sees((2026, "15", "3X999"), (2026, "15", "A/../B"), (2026, "..", "3X998"))
     harness.sync()
     assert harness.urls == [syllabus_url(2026, "15", "3X999")]
+
+
+@pytest.mark.parametrize("status", [500, 503, 302, 301, 403])
+def test_only_200_and_404_settle_a_course_any_other_status_is_retried(harness, status) -> None:
+    """A server hiccup on one day must not leave the term's syllabus empty for good (RW3 S9)."""
+    harness.sees((2026, "15", "3X001"), (2026, "15", "3X002"))
+    harness.session.answer = lambda url: utf8_response("<html>busy</html>", status)
+    first = harness.sync()
+    assert harness.rows() == {}  # nothing stored: neither 5xx nor 3xx is an answer about the page
+    assert len(harness.urls) == 2 and first["syllabi"]["retry_later"] == 2
+    assert first["syllabi"]["http_errors"] == 0 and first["syllabi"]["network_error"] is None
+
+    harness.session.answer = lambda url: utf8_response("", 404)  # the next sync asks again
+    second = harness.sync()
+    assert len(harness.urls) == 4 and second["syllabi"]["retry_later"] == 0
+    assert set(harness.rows()) == {(2026, "15", "3X001"), (2026, "15", "3X002")}
+    third = harness.sync()
+    assert len(harness.urls) == 4 and third["syllabi"]["fetched"] == 0  # settled now
+
+
+def test_a_retried_status_still_counts_against_the_twenty_page_limit(harness) -> None:
+    codes = [(2026, "15", f"3X{n:03d}") for n in range(25)]
+    harness.sees(*codes)
+    harness.session.answer = lambda url: utf8_response("", 503)
+    first = harness.sync()
+    assert len(harness.urls) == 20 and first["syllabi"]["retry_later"] == 20
+    assert first["syllabi"]["pending"] == 5
+    assert harness.session.calls and all(call["cookies"] == [] for call in harness.session.calls)

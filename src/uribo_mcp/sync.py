@@ -670,12 +670,19 @@ def _syllabus_pause(settings: Settings) -> None:
     time.sleep(settings.sync.request_interval_seconds)
 
 
+# The only answers that settle a course: the page, or "there is no page".
+SETTLED_SYLLABUS_STATUSES = (200, 404)
+
+
 def _fetch_syllabi(settings: Settings, keys: list[tuple[int, str, str]]) -> dict[str, Any]:
     """Fetch the public syllabus of each course seen in this sync that has none yet (D11).
 
-    A page is requested once per course and term: the result is stored whatever the
-    HTTP status (404 included) and the key is never requested again.  At most
-    ``MAX_SYLLABUS_REQUESTS`` pages per sync, ``request_interval_seconds`` apart.
+    Only an answer about the page settles a course: HTTP 200 (stored with its fields)
+    and 404 (stored as "no page") are stored and the key is never requested again.
+    Any other status (5xx, a redirect, 403, ...) says nothing about the page, so
+    nothing is stored and the course is asked again at the next sync; it is counted
+    in ``retry_later``.  At most ``MAX_SYLLABUS_REQUESTS`` pages per sync (retried
+    ones included), ``request_interval_seconds`` apart, never with a cookie.
     A network error stores nothing (the course is retried next time) and ends the
     batch.  Nothing here raises for a syllabus problem: the sync status is unaffected.
     """
@@ -692,6 +699,7 @@ def _fetch_syllabi(settings: Settings, keys: list[tuple[int, str, str]]) -> dict
         "fetched": 0,
         "ok": 0,
         "http_errors": 0,
+        "retry_later": 0,
         "pending": 0,
         "network_error": None,
     }
@@ -709,14 +717,17 @@ def _fetch_syllabi(settings: Settings, keys: list[tuple[int, str, str]]) -> dict
     if not batch:
         return summary
     session = _syllabus_session()
-    for year, shozoku, code in batch:
+    for position, (year, shozoku, code) in enumerate(batch):
         _syllabus_pause(settings)
         try:
             fetched = fetch_syllabus(session, year, shozoku, code)
         except requests.RequestException as exc:
             summary["network_error"] = type(exc).__name__
-            summary["pending"] += len(batch) - summary["fetched"]
+            summary["pending"] += len(batch) - position
             break
+        if fetched.http_status not in SETTLED_SYLLABUS_STATUSES:
+            summary["retry_later"] += 1  # nothing is stored: the next sync asks again
+            continue
         parsed = parse_syllabus(fetched.content) if fetched.content is not None else None
         with database(settings.paths.db_path) as conn, conn:
             conn.execute(
