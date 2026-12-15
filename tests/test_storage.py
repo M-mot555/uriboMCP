@@ -274,6 +274,20 @@ def test_a_referenced_file_is_never_deleted_even_when_it_is_a_duplicate(settings
     assert storage.storage_report(settings)["duplicates"]["redundant_bytes"] == 3  # shown only
 
 
+def test_empty_files_are_never_treated_as_duplicates(settings):
+    course = add_course(settings, "20263X0992001", "Course")
+    empty_attachment = add_file(settings, course, 1, "empty.txt", b"")  # referenced, 0 bytes
+    keep_marker = settings.paths.cache_dir / ".keep"
+    keep_marker.write_bytes(b"")  # an unreferenced 0-byte file that is not a copy of anything
+
+    payload, code = storage.prune(settings, orphans=True, apply=True, now=NOW)
+
+    assert code == 0 and payload["failed"] == []
+    assert keep_marker.exists() and empty_attachment.exists()
+    assert actions(payload)["orphan_identical_files"]["count"] == 0
+    assert storage.storage_report(settings)["duplicates"]["groups"] == 0
+
+
 def test_a_cache_file_outside_attachments_is_judged_by_content_not_by_folder(settings):
     course = add_course(settings, "20263X0992001", "Course")
     add_file(settings, course, 1, "kept.pdf", b"payload")
@@ -349,6 +363,22 @@ def test_big_out_files_and_scheduler_log_move_to_dot_one_once(settings):
     assert actions(payload)["rotated_logs"]["count"] == 2
 
 
+def test_rotating_a_log_reports_only_the_space_the_overwritten_dot_one_frees(settings):
+    logs = settings.paths.jobs_log_dir
+    (logs / "task.out").write_bytes(b"o" * (storage.LOG_ROTATE_BYTES + 10))  # no .1 yet: frees nothing
+    (logs / "scheduler.log").write_bytes(b"n" * (storage.LOG_ROTATE_BYTES + 1))
+    (logs / "scheduler.log.1").write_bytes(b"previous generation")  # 19 bytes are overwritten
+
+    plan, _ = storage.prune(settings, logs=True, now=NOW)
+    assert actions(plan)["rotated_logs"] == {"kind": "rotated_logs", "count": 2, "bytes": len(b"previous generation")}
+
+    payload, code = storage.prune(settings, logs=True, apply=True, now=NOW)
+
+    assert code == 0
+    assert actions(payload)["rotated_logs"] == {"kind": "rotated_logs", "count": 2, "bytes": len(b"previous generation")}
+    assert (logs / "scheduler.log.1").stat().st_size == storage.LOG_ROTATE_BYTES + 1
+
+
 # --- prune --history -----------------------------------------------------------------------------
 
 
@@ -422,13 +452,48 @@ def test_apply_exits_2_and_changes_nothing_while_sync_lock_is_held(settings, cap
     config = tmp_path / "config.toml"
 
     with FileLock(str(settings.paths.lock_path)):
-        code = cli.main(["--config", str(config), "--root", str(tmp_path), "storage", "prune", "--apply"])
+        code = cli.main(
+            ["--config", str(config), "--root", str(tmp_path), "storage", "prune", "--orphans", "--logs", "--history", "--apply"]
+        )
 
     assert code == 2
     payload = json.loads(capsys.readouterr().out)
     assert payload["refused"] is True and "sync is running" in payload["reason"]
     assert snapshot(settings) == before
     assert len(list(settings.paths.cache_dir.rglob("twin.pdf"))) == 1
+
+
+def test_apply_without_a_target_flag_changes_nothing_and_names_the_flags(settings, capsys, tmp_path):
+    seed_everything(settings)
+    before = snapshot(settings)
+    config = tmp_path / "config.toml"
+
+    code = cli.main(["--config", str(config), "--root", str(tmp_path), "storage", "prune", "--apply"])
+
+    assert code == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["refused"] is True and payload["actions"] == []
+    for flag in ("--orphans", "--logs", "--history"):
+        assert flag in payload["reason"]
+    assert snapshot(settings) == before
+    assert len(list(settings.paths.cache_dir.rglob("twin.pdf"))) == 1
+
+
+def test_apply_without_a_target_flag_is_refused_before_the_lock_is_taken(settings):
+    with FileLock(str(settings.paths.lock_path)):
+        payload, code = storage.prune(settings, apply=True, now=NOW)
+    assert code == 2 and "--history" in payload["reason"] and "sync is running" not in payload["reason"]
+
+
+def test_a_plan_without_a_target_flag_still_shows_orphans_logs_and_history(settings, capsys, tmp_path):
+    seed_everything(settings)
+    config = tmp_path / "config.toml"
+
+    assert cli.main(["--config", str(config), "--root", str(tmp_path), "storage", "prune"]) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["apply"] is False and "refused" not in payload
+    assert {"orphan_identical_files", "job_logs", "rotated_logs", "sync_jobs"} <= set(actions(payload))
 
 
 def test_a_plan_without_apply_does_not_need_the_lock(settings):
@@ -439,7 +504,7 @@ def test_a_plan_without_apply_does_not_need_the_lock(settings):
 
 
 def test_apply_releases_the_lock_when_it_is_done(settings):
-    storage.prune(settings, apply=True, now=NOW)
+    storage.prune(settings, orphans=True, logs=True, history=True, apply=True, now=NOW)
     with FileLock(str(settings.paths.lock_path)).acquire(timeout=0):
         pass
 

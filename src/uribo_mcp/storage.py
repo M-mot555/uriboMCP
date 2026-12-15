@@ -160,6 +160,8 @@ def scan_cache(cache_dir: Path, conn: sqlite3.Connection | None) -> CacheScan:
 
     by_size: dict[int, list[CacheFile]] = defaultdict(list)
     for entry in scan.files:
+        if entry.size == 0:
+            continue  # empty files are all "identical", yet they are markers (``.keep``), not copies
         by_size[entry.size].append(entry)
     by_hash: dict[tuple[int, str], list[CacheFile]] = defaultdict(list)
     for same_size in by_size.values():
@@ -336,7 +338,8 @@ def _plan_logs(
 
     A job log is deleted ``JOB_LOG_DAYS`` after its job finished (``sync_jobs.finished_at``);
     a log whose job row is gone is judged by its mtime; a log whose job has not finished
-    is kept.  ``*.out`` and ``scheduler.log`` over 1 MiB are renamed to ``<name>.1``.
+    is kept.  ``*.out`` and ``scheduler.log`` over 1 MiB are renamed to ``<name>.1``; their
+    size here is the size of the old ``<name>.1`` that the rename overwrites (0 when there is none).
     """
     finished: dict[str, Any] = {}
     if conn is not None:
@@ -358,7 +361,9 @@ def _plan_logs(
             if ended is not None and ended < cutoff:
                 delete.append((path, size))
         elif (path.name in ROTATED_LOG_NAMES or path.name.endswith(ROTATED_LOG_SUFFIX)) and size > LOG_ROTATE_BYTES:
-            rotate.append((path, size))
+            # The renamed file keeps its bytes; what is freed is the old ``.1`` it overwrites.
+            previous = path.with_name(path.name + ".1")
+            rotate.append((path, 0 if previous.is_symlink() else _size(previous)))
     return delete, rotate
 
 
@@ -455,10 +460,27 @@ def prune(
 ) -> tuple[dict[str, Any], int]:
     """Plan (or with ``apply``, run) the selected trims; returns ``(json, exit code)``.
 
-    Selecting nothing means orphans + logs + history (``--vacuum`` is always opt-in).
+    Selecting nothing means a plan of orphans + logs + history (``--vacuum`` is always opt-in),
+    but ``apply`` then needs an explicit target: it is refused, exit 2, and nothing changes.
     """
     now = now or datetime.now(UTC)
     if not (orphans or logs or history or vacuum):
+        if apply:
+            return (
+                {
+                    "apply": True,
+                    "refused": True,
+                    "reason": (
+                        "--apply needs at least one target; choose from --orphans, --logs, --history, "
+                        "--vacuum (run without --apply to see the plan for orphans, logs and history); "
+                        "nothing was changed"
+                    ),
+                    "actions": [],
+                    "db_before": None,
+                    "db_after": None,
+                },
+                EXIT_REFUSED,
+            )
         orphans = logs = history = True
     lock: FileLock | None = None
     if apply:

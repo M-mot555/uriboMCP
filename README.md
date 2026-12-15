@@ -167,7 +167,7 @@ Windows では `uribo-mcp.exe` を実行中のまま `.venv` を置き換えら�
 ```powershell
 uv run uribo-mcp storage                        # 容量の内訳（読むだけ）
 uv run uribo-mcp storage prune                  # 削減の計画と見込み量だけを出す（何も変えません）
-uv run uribo-mcp storage prune --apply          # 実際に削減する
+uv run uribo-mcp storage prune --orphans --logs --history --apply  # 実際に削減する（対象を明示する）
 uv run uribo-mcp storage prune --vacuum --apply # データベースも詰める（前後のサイズが出る）
 ```
 
@@ -175,12 +175,15 @@ uv run uribo-mcp storage prune --vacuum --apply # データベースも詰める
 各表の行数を JSON で出します。学期が見出しではなく idnumber からの推定のときは `term_estimated: true` です。
 CLI だけの機能で、MCP ツールには出しません。
 
-`storage prune` は `--orphans`（`--logs`、`--history`）で対象を選びます（何も付けなければこの 3 つ。`--vacuum` は必ず明示）。
-`--apply` が無ければ何も変えません。`--apply` は `sync.lock` を取り、同期中なら何もせず終了コード 2 で止まります。
+`storage prune` は `--orphans`（`--logs`、`--history`）で対象を選びます。対象を何も付けない計画の表示は、この 3 つの計画です
+（`--vacuum` は必ず明示）。`--apply` が無ければ何も変えません。`--apply` には対象のフラグが 1 つ以上必要で、無いときは
+何も消さず、使えるフラグを示して終了コード 2 で止まります。`--apply` は `sync.lock` を取り、同期中なら何もせず終了コード 2 で止まります。
 
 - `--orphans`: どの添付からも参照されず、参照されているファイルとバイト単位で同一のキャッシュファイルだけを消します。
-  参照されている重複や、同一の相手がいない孤立ファイルは表示だけで、教材は自動では消しません
+  参照されている重複や、同一の相手がいない孤立ファイルは表示だけで、教材は自動では消しません。
+  サイズ 0 のファイル（`.keep` など）は重複として数えません
 - `--logs`: ジョブのログを、ジョブ終了（記録が無ければファイルの更新）から 30 日後に消します。1 MiB を超えた `*.out` と `scheduler.log` は `.1` に回します
+  （`rotated_logs` の `bytes` は、上書きされる古い `.1` の大きさ。無ければ 0。回したファイル自体の大きさではありません）
 - `--history`: `sync_jobs` は終了から 30 日、`scrape_log` は 90 日（ソースごとの最新行と最新の成功行は残す）、`item_revisions` は 365 日を超えた行を消します
 - `--vacuum`: 削除の後に VACUUM を行います
 
