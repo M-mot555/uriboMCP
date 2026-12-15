@@ -283,3 +283,28 @@ def test_office_xml_with_a_doctype_is_not_read(tmp_path):
     for path in (docx, pptx, shared):
         result = extract_document(path)
         assert result.status == "error" and "DOCTYPE" in result.error and result.pages == (), path.name
+
+
+def test_a_docx_without_word_document_xml_is_an_extraction_error(tmp_path):
+    path = tmp_path / "broken.docx"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("[Content_Types].xml", "<Types/>")
+        archive.writestr("_rels/.rels", "<Relationships/>")
+    result = extract_document(path)
+    assert result.status == "error"
+    assert "word/document.xml" in result.error
+    assert result.pages == ()
+
+
+def test_pptx_and_xlsx_without_slides_or_sheets_do_not_raise(tmp_path):
+    # Empty Office containers: no exception may leave extract_document.
+    pptx = tmp_path / "empty.pptx"
+    with zipfile.ZipFile(pptx, "w") as archive:
+        archive.writestr("ppt/presentation.xml", "<presentation/>")
+    xlsx = tmp_path / "empty.xlsx"
+    with zipfile.ZipFile(xlsx, "w") as archive:
+        archive.writestr("xl/workbook.xml", "<workbook/>")
+    for path in (pptx, xlsx):
+        result = extract_document(path)
+        assert result.status in {"ok", "error"}, path.name
+        assert result.pages == () or all(page.text == "" for page in result.pages), path.name

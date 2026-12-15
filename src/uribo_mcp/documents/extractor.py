@@ -118,7 +118,10 @@ class _ZipBudget:
         self.remaining = limit
 
     def read(self, name: str) -> bytes:
-        declared = self.archive.getinfo(name).file_size
+        try:
+            declared = self.archive.getinfo(name).file_size
+        except KeyError:
+            raise ValueError(f"{name} is missing from the file") from None
         if declared > min(self.limit, self.remaining):
             raise ValueError(self._message(name))
         with self.archive.open(name) as handle:
