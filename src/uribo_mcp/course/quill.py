@@ -16,6 +16,29 @@ import re
 ALLOWED_NAMES = ("reportContents", "courseContents", "onlineContents")
 
 _JS_STRING = r'"((?:\\.|[^"\\])*)"'
+_SCRIPT = re.compile(r"<script\b[^>]*>(.*?)</script\s*>", re.S | re.I)
+# Escapes a JavaScript string may hold that JSON does not know: backslash-quote, -xHH, -v and -0.
+# A backslash followed by any other character is matched as a pair, so an escaped backslash
+# never hides the character after it.
+_JS_ONLY_ESCAPE = re.compile(r"\\(?:(')|x([0-9A-Fa-f]{2})|(v)|(0)(?![0-9])|.)", re.S)
+
+
+def _json_escapes(literal: str) -> str:
+    """Rewrite the escapes of a JavaScript string literal that are not valid JSON."""
+
+    def fix(match: re.Match[str]) -> str:
+        quote, hex_pair, vtab, nul = match.groups()
+        if quote:
+            return "'"
+        if hex_pair:
+            return "\\u00" + hex_pair
+        if vtab:
+            return "\\u000b"
+        if nul:
+            return "\\u0000"
+        return match.group(0)
+
+    return _JS_ONLY_ESCAPE.sub(fix, literal)
 
 
 def quill_text(html: str, name: str) -> str | None:
@@ -27,17 +50,15 @@ def quill_text(html: str, name: str) -> str | None:
     """
     if name not in ALLOWED_NAMES:
         return None
-    call = re.search(
-        r"_QuillUtil\." + re.escape(name) + r"\.setJsonData\(\s*" + _JS_STRING,
-        html,
-        re.S,
-    )
+    pattern = re.compile(r"_QuillUtil\." + re.escape(name) + r"\.setJsonData\(\s*" + _JS_STRING, re.S)
+    # Only script code sets an editor's content; the same words in visible text (a title, a comment) are not it.
+    call = next((found for block in _SCRIPT.findall(html) if (found := pattern.search(block))), None)
     if not call:
         return None
     try:
         # The argument is a JavaScript string literal: decoding it as a JSON
-        # string undoes \uXXXX, \" and \n the same way the browser would.
-        payload = json.loads('"' + call.group(1) + '"')
+        # string undoes \uXXXX, \" and \n the same way the browser would (once the escapes JSON lacks are rewritten).
+        payload = json.loads('"' + _json_escapes(call.group(1)) + '"')
         data = json.loads(payload)
     except (TypeError, ValueError):
         return None

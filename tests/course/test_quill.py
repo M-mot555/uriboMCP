@@ -16,18 +16,23 @@ $(document).ready(function() {
 """
 
 
+def in_script(js: str) -> str:
+    """The editor call as the page ships it: inside a script element."""
+    return f"<script>{js}</script>"
+
+
 def test_report_contents_joins_ops_and_renders_a_formula():
     assert quill_text(REPORT_PAGE, "reportContents") == "説明文の本体\n\n$x^2$2 行目"
 
 
 def test_unicode_escapes_in_the_js_string_are_decoded():
     html = r"""_QuillUtil.onlineContents.setJsonData("{\"ops\":[{\"insert\":\"\u6388\u696D\\n\"}]}")"""
-    assert quill_text(html, "onlineContents") == "授業"
+    assert quill_text(in_script(html), "onlineContents") == "授業"
 
 
 def test_escaped_double_quotes_survive_both_layers():
     html = r'_QuillUtil.courseContents.setJsonData("{\"ops\":[{\"insert\":\"\u5F7C\u306F\\\"\u305D\u3046\\\"\u3068\u8A00\u3063\u305F\\n\"}]}")'
-    assert quill_text(html, "courseContents") == '彼は"そう"と言った'
+    assert quill_text(in_script(html), "courseContents") == '彼は"そう"と言った'
 
 
 def test_only_the_allowed_editor_names_are_read():
@@ -42,7 +47,7 @@ def test_only_the_allowed_editor_names_are_read():
 
 def test_object_inserts_other_than_formulas_are_dropped():
     html = r'_QuillUtil.reportContents.setJsonData("{\"ops\":[{\"insert\":\"\u524D\"},{\"insert\":{\"image\":\"data:image/png;base64,AAAA\"}},{\"insert\":\"\u5F8C\"}]}")'
-    assert quill_text(html, "reportContents") == "前後"
+    assert quill_text(in_script(html), "reportContents") == "前後"
 
 
 def test_unreadable_payloads_return_none():
@@ -52,3 +57,20 @@ def test_unreadable_payloads_return_none():
     assert quill_text(broken, "reportContents") is None
     not_ops = r"""_QuillUtil.reportContents.setJsonData("{\"ops\":\"text\"}");"""
     assert quill_text(not_ops, "reportContents") is None
+
+
+def test_a_backslash_quote_inside_the_js_string_does_not_hide_the_text():
+    """JavaScript allows a backslash before a single quote in a string; JSON does not."""
+    # "~" stands for a backslash: the page holds  setJsonData("{~"ops~":[{~"insert~":~"it~'s ok~"}]}")
+    js = "_QuillUtil.reportContents.setJsonData(\"{~\"ops~\":[{~\"insert~\":~\"it~'s ok~\"}]}\")".replace("~", chr(92))
+    assert chr(92) + "'" in js
+    assert quill_text(in_script(js), "reportContents") == "it's ok"
+
+
+def test_the_editor_call_is_read_only_from_script_elements():
+    spoof = r'''_QuillUtil.reportContents.setJsonData("{\"ops\":[{\"insert\":\"SPOOFED\"}]}")'''
+    real = r'''_QuillUtil.reportContents.setJsonData("{\"ops\":[{\"insert\":\"REAL\"}]}")'''
+    page = f"<h1>{spoof}</h1><p>{spoof}</p><script>{real}</script>"
+    assert quill_text(page, "reportContents") == "REAL"
+    assert quill_text(f"<h1>{spoof}</h1><script>var x = 1;</script>", "reportContents") is None
+    assert quill_text(f"<h1>{spoof}</h1>", "reportContents") is None
