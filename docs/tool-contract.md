@@ -2,6 +2,10 @@
 
 長い同期は `start_refresh` がすぐに job ID を返します。完了は `get_refresh_status` で確認します。
 
+`get_deadlines` の `date_from` / `date_to` は、`+09:00` や `Z` などタイムゾーン付きの
+ISO 8601 も受け付け、JST に直してから比較します。DB 上で `available=0` になった項目
+（非公開・削除・履修取消）は `get_deadlines` `get_today` `get_unread` `get_course` に出しません。
+
 一覧の `fields` は後方互換のため `"full"` が既定です。必要な基本項目だけに
 絞る場合は `fields="summary"` を明示してください。検索の `include_text` も
 既定は `true`（全文）です。`include_text=false` を指定すると、文書結果は
