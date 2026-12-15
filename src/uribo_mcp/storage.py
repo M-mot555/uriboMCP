@@ -38,6 +38,7 @@ from filelock import FileLock, Timeout
 
 from uribo_mcp.config import Settings
 from uribo_mcp.db import database
+from uribo_mcp.repository import _BEST_SYLLABUS_ROWID, _loads_object
 from uribo_mcp.terms import effective_term
 
 SYNC_JOB_DAYS = 30
@@ -242,7 +243,31 @@ def _log_files(log_dir: Path) -> list[tuple[Path, int]]:
 # --- `storage` (display) ------------------------------------------------------------------------
 
 
-def _term_fields(course: sqlite3.Row | None) -> dict[str, Any]:
+def _courses_with_syllabus_term(conn: sqlite3.Connection, columns: str) -> dict[int, dict[str, Any]]:
+    """``courses`` rows by id, each with the syllabus' 開講区分 as ``syllabus_term``.
+
+    The syllabus is joined the way ``list_courses`` joins it (same year and
+    timetable code, a fetched page first), so that ``effective_term`` follows
+    design D6 here too: the course's own term, the syllabus, then the idnumber.
+    ``columns`` are ``courses`` columns written as ``c.name``.
+    """
+    try:
+        cursor = conn.execute(
+            f"SELECT {columns}, s.fields_json AS syl_fields FROM courses c "
+            f"LEFT JOIN syllabi s ON s.rowid = ({_BEST_SYLLABUS_ROWID.format(alias='c')})"
+        )
+    except sqlite3.OperationalError:  # a database from before the syllabus tables
+        cursor = conn.execute(f"SELECT {columns}, NULL AS syl_fields FROM courses c")
+    courses: dict[int, dict[str, Any]] = {}
+    for row in cursor:
+        course = dict(row)
+        fields = _loads_object(course.pop("syl_fields")).get("fields")
+        course["syllabus_term"] = fields.get("開講区分") if isinstance(fields, dict) else None
+        courses[int(course["id"])] = course
+    return courses
+
+
+def _term_fields(course: sqlite3.Row | dict[str, Any] | None) -> dict[str, Any]:
     if course is None:
         return {"academic_year": None, "term": None, "term_estimated": False}
     return effective_term(course).to_dict()
@@ -252,12 +277,11 @@ def storage_report(settings: Settings) -> dict[str, Any]:
     db_path = settings.paths.db_path
     with _read_db(db_path) as conn:
         scan = scan_cache(settings.paths.cache_dir, conn)
-        courses = {}
+        courses: dict[int, dict[str, Any]] = {}
         if conn is not None:
-            for row in conn.execute(
-                "SELECT id, course_name, idnumber, academic_year, term FROM courses"
-            ):
-                courses[int(row["id"])] = row
+            courses = _courses_with_syllabus_term(
+                conn, "c.id, c.course_name, c.idnumber, c.academic_year, c.term, c.course_code"
+            )
         info = db_info(db_path, conn)
         tables = _table_counts(conn)
 
@@ -747,10 +771,9 @@ def _plan_archive(cache_root: Path, conn: sqlite3.Connection | None, cutoff_rank
     plan = _ArchivePlan()
     if conn is None:
         return plan
-    courses = {
-        int(row["id"]): row
-        for row in conn.execute("SELECT id, course_name, idnumber, academic_year, term, available FROM courses")
-    }
+    courses = _courses_with_syllabus_term(
+        conn, "c.id, c.course_name, c.idnumber, c.academic_year, c.term, c.course_code, c.available"
+    )
     attachments = conn.execute(
         "SELECT id, course_id, local_path FROM attachments "
         "WHERE local_path IS NOT NULL AND local_path != '' ORDER BY id"

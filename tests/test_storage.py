@@ -982,3 +982,57 @@ def test_archive_skips_a_file_that_two_attachments_share(settings, archive_dir):
 
     assert code == 1 and payload["moved"] == 0 and {f["kind"] for f in payload["failed"]} == {"shared_file"}
     assert shared.read_bytes() == b"shared"
+
+
+# --- the syllabus' 開講区分 is the second source of a term (D6, RW3 S7) ---------------------------
+
+
+def add_coded_course(settings, idnumber, name, code, *, year, syllabus_term, available=1, status=200):
+    """A course with no term of its own and a public syllabus that names one."""
+    with database(settings.paths.db_path) as conn:
+        cursor = conn.execute(
+            "INSERT INTO courses(source, idnumber, course_name, academic_year, term, course_code, available) "
+            "VALUES ('beef', ?, ?, ?, NULL, ?, ?)",
+            (idnumber, name, year, code, available),
+        )
+        conn.execute(
+            "INSERT INTO syllabi(academic_year, shozoku_code, course_code, http_status, fields_json) "
+            "VALUES (?, '15', ?, ?, ?)",
+            (year, code, status, json.dumps({"fields": {"開講区分": syllabus_term}}, ensure_ascii=False)),
+        )
+        conn.commit()
+        assert cursor.lastrowid is not None
+        return cursor.lastrowid
+
+
+def test_report_takes_the_term_from_the_syllabus_before_the_idnumber(settings):
+    # The idnumber would be read as 2026 前期; the syllabus says 後期 and is not an estimate.
+    course = add_coded_course(settings, "20263X9991001", "Syl", "3X999", year=2026, syllabus_term="後期")
+    add_file(settings, course, 1, "a.pdf", b"A" * 10)
+
+    report = storage.storage_report(settings)
+
+    (row,) = report["by_course"]
+    assert (row["academic_year"], row["term"], row["term_estimated"]) == (2026, "後期", False)
+    assert [(r["academic_year"], r["term"], r["term_estimated"]) for r in report["by_term"]] == [(2026, "後期", False)]
+
+
+def test_archive_judges_the_term_by_the_syllabus_too(settings, archive_dir):
+    old = add_coded_course(
+        settings, "x-old", "Old by syllabus", "3X998", year=2024, syllabus_term="前期", available=0
+    )
+    unfetched = add_coded_course(
+        settings, "x-404", "No syllabus", "3X997", year=2024, syllabus_term="前期", available=0, status=404
+    )
+    with database(settings.paths.db_path) as conn:  # a 404 page holds no fields
+        conn.execute("UPDATE syllabi SET fields_json='{}' WHERE course_code='3X997'")
+        conn.commit()
+    add_file(settings, old, 1, "a.pdf", b"aaa")
+    add_file(settings, unfetched, 2, "b.pdf", b"bbb")
+
+    payload, _code = storage.archive(settings, before=BEFORE, to=archive_dir, now=NOW)
+
+    (row,) = payload["courses"]
+    assert row["course_id"] == old
+    assert (row["academic_year"], row["term"], row["term_estimated"]) == (2024, "前期", False)
+    assert payload["excluded_courses"] == {"term_unknown": 1}
