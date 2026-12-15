@@ -39,6 +39,9 @@ _MEDIA_TYPES = {
     ".csv": "text/csv", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp",
 }
 _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".tif", ".tiff", ".bmp"}
+# Read through the built-in Office Open XML fallbacks; switched off together by
+# ``features.office_documents``.
+_OFFICE_SUFFIXES = frozenset({".docx", ".pptx", ".xlsx"})
 # Read as plain text: tabular text, markup that is written by hand, and program
 # sources handed out as course material.
 _TEXT_SUFFIXES = frozenset({
@@ -283,11 +286,14 @@ def extract_document(
     *,
     limits: DocumentLimits | None = None,
     ocr_backend: OcrBackend | None = None,
+    office_documents: bool = True,
 ) -> DocumentResult:
     """Extract a local attachment into bounded pages and search chunks.
 
     Status is one of ``ok``, ``password_required``, ``unsupported`` or
     ``error``. Files beyond ``max_bytes`` are rejected before parsing.
+    With ``office_documents=False`` (``features.office_documents``) Word,
+    PowerPoint and Excel files are reported as ``unsupported``.
     """
     limits = limits or DocumentLimits()
     file_path = Path(path)
@@ -296,6 +302,13 @@ def extract_document(
     media_type = _MEDIA_TYPES.get(suffix) or mimetypes.guess_type(file_path.name)[0]
     if file_path.stat().st_size > limits.max_bytes:
         return DocumentResult("error", digest, media_type, error=f"size_limit_exceeded: {limits.max_bytes} bytes")
+    if not office_documents and suffix in _OFFICE_SUFFIXES:
+        return DocumentResult(
+            "unsupported",
+            digest,
+            media_type,
+            error=f"office documents are disabled by features.office_documents: {suffix}",
+        )
     try:
         truncated = False
         if suffix == ".pdf":

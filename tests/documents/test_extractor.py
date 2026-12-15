@@ -61,6 +61,31 @@ def test_office_open_xml_fallbacks_extract_document_slide_and_sheet_text(tmp_pat
     assert "セル値" in extract_document(xlsx).pages[0].text
 
 
+def test_office_documents_false_reports_office_files_as_unsupported(tmp_path):
+    """Issue #22 (あわせて): features.office_documents switches these off."""
+    docx = tmp_path / "lecture.docx"
+    with zipfile.ZipFile(docx, "w") as archive:
+        archive.writestr("word/document.xml", "<w:document xmlns:w='w'><w:body><w:p><w:t>文書本文</w:t></w:p></w:body></w:document>")
+    pptx = tmp_path / "slides.pptx"
+    with zipfile.ZipFile(pptx, "w") as archive:
+        archive.writestr("ppt/slides/slide1.xml", "<p:sld xmlns:p='p'><p:t>スライド本文</p:t></p:sld>")
+    xlsx = _write_xlsx(
+        tmp_path / "sheet.xlsx",
+        "<sst xmlns='x'><si><t>セル値</t></si></sst>",
+        "<worksheet xmlns='x'><sheetData><row><c t='s'><v>0</v></c></row></sheetData></worksheet>",
+    )
+    plain = tmp_path / "notes.txt"
+    plain.write_text("本文", encoding="utf-8")
+    for path in (docx, pptx, xlsx):
+        result = extract_document(path, office_documents=False)
+        assert result.status == "unsupported", path
+        assert result.pages == () and result.chunks == ()
+        assert "office_documents" in (result.error or "")
+        assert result.sha256 == sha256_file(path)
+    assert extract_document(docx).status == "ok"
+    assert extract_document(plain, office_documents=False).status == "ok"
+
+
 def _write_xlsx(path: Path, shared_strings_xml: str, sheet_xml: str) -> Path:
     with zipfile.ZipFile(path, "w") as archive:
         archive.writestr("xl/sharedStrings.xml", shared_strings_xml)

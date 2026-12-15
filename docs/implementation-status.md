@@ -13,7 +13,7 @@
 
 1. `get_changes`: 新規、更新、非公開化と変更フィールドを履歴化
 2. OCR: 画像と低文字量PDFページをTesseractで抽出（任意のローカル依存）
-3. PDF以外: DOCX、PPTX、XLSX、TXT、CSV、主要画像形式、プログラムのソースコード、Jupyter ノートブック（セルの本文のみ）を抽出
+3. PDF以外: DOCX、PPTX、XLSX、TXT、CSV、主要画像形式、プログラムのソースコード、Jupyter ノートブック（セルの本文のみ）を抽出。DOCX／PPTX／XLSX は `features.office_documents = false` で `unsupported` 扱いにできる
 4. 状態取得: 課題、テスト、アンケート、出席の期限・公開期間・状態
 5. `build_study_context`: 授業内検索結果を項目／ファイル／ページ引用つきで返却
 6. `export_materials`: 設定済みルート内へ授業名／教材名で安全に整理コピー

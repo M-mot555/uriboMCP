@@ -1,4 +1,8 @@
+import io
+import zipfile
 from pathlib import Path
+
+import pytest
 
 from uribo_mcp.config import load_settings
 from uribo_mcp.course.client import DownloadedFile
@@ -433,3 +437,45 @@ def test_failed_reread_keeps_the_row_and_the_sync(tmp_path: Path, monkeypatch) -
             assert result["attachments_failed"] == 0, stand_in.__name__
             assert _rows(connection) == before, stand_in.__name__
         assert client.download_calls == 1
+
+
+def _xlsx_bytes() -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("xl/sharedStrings.xml", "<sst xmlns='x'><si><t>セル値</t></si></sst>")
+        archive.writestr(
+            "xl/worksheets/sheet1.xml",
+            "<worksheet xmlns='x'><sheetData><row><c t='s'><v>0</v></c></row></sheetData></worksheet>",
+        )
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("office_documents", "expected"),
+    [(False, "unsupported"), (True, "ok")],
+)
+def test_office_document_extraction_follows_the_feature_setting(
+    tmp_path: Path, office_documents: bool, expected: str
+) -> None:
+    """Issue #22 (あわせて): features.office_documents must gate .docx/.pptx/.xlsx."""
+    (tmp_path / "config.local.toml").write_text(
+        f"[features]\noffice_documents = {str(office_documents).lower()}\n",
+        encoding="utf-8",
+    )
+    settings = load_settings(root=tmp_path)
+    assert settings.features.office_documents is office_documents
+    client = NamedFileClient("sheet.xlsx", _xlsx_bytes())
+    with database(settings.paths.db_path) as connection:
+        ingestor = _ingestor(settings, connection, client)
+        result = ingestor.sync_course(idnumber="C1")
+        row = connection.execute(
+            "SELECT extract_status,error_message FROM attachments"
+        ).fetchone()
+        chunks = connection.execute("SELECT text FROM document_chunks").fetchall()
+    assert result["attachments_downloaded"] == 1
+    assert row["extract_status"] == expected
+    if office_documents:
+        assert any("セル値" in chunk["text"] for chunk in chunks)
+    else:
+        assert "office_documents" in (row["error_message"] or "")
+        assert chunks == []

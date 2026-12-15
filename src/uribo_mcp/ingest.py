@@ -287,7 +287,12 @@ class AttachmentIngestor:
             if self.settings.features.ocr
             else None
         )
-        return extract_document(path, limits=limits, ocr_backend=ocr)
+        return extract_document(
+            path,
+            limits=limits,
+            ocr_backend=ocr,
+            office_documents=self.settings.features.office_documents,
+        )
 
     def _store_text(
         self,
