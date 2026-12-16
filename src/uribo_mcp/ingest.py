@@ -718,43 +718,40 @@ class CourseIngestor:
             metadata=metadata,
         )
 
-    def _with_detail(self, content: dict[str, Any], *, idnumber: str) -> dict[str, Any]:
-        _, detailed = self._fetch_detail(content, idnumber=idnumber)
-        return detailed
-
     def _fetch_detail(
         self, content: dict[str, Any], *, idnumber: str
     ) -> tuple[DetailStatus, dict[str, Any]]:
         category = content["category"]
         url = str(content.get("url") or "")
-        if category == "assignment":
-            if not url:
-                return "not_requested", content
-            query = parse_qs(urlparse(url).query)
-            fetch = lambda: parse_assignment_detail(
-                self.client.fetch_assignment_detail(url),
-                idnumber=idnumber,
-                report_id=(query.get("reportId") or [None])[0],
-                base_url=self.client.base_url,
-            )
-        elif category == "announcement":
-            source_id = str(content["stable_id"]).rsplit("/", 1)[-1]
-            if source_id.startswith("derived-"):
-                return "not_requested", content
-            fetch = lambda: parse_announcement_detail(
-                self.client.fetch_announcement_detail(
-                    information_id=source_id,
-                    idnumber=idnumber,
-                    rishunen=(content.get("metadata") or {}).get("rishunen"),
-                ),
-                idnumber=idnumber,
-                info_id=source_id,
-                base_url=self.client.base_url,
-            )
-        else:
+        source_id = str(content["stable_id"]).rsplit("/", 1)[-1]
+        if category == "assignment" and not url:
+            return "not_requested", content
+        if category == "announcement" and source_id.startswith("derived-"):
+            # The parser could not find an informationId; posting the derived
+            # one would only ask BEEF+ for a record that does not exist.
+            return "not_requested", content
+        if category not in ("assignment", "announcement"):
             return "not_requested", content
         try:
-            detail = fetch()
+            if category == "assignment":
+                query = parse_qs(urlparse(url).query)
+                detail = parse_assignment_detail(
+                    self.client.fetch_assignment_detail(url),
+                    idnumber=idnumber,
+                    report_id=(query.get("reportId") or [None])[0],
+                    base_url=self.client.base_url,
+                )
+            else:
+                detail = parse_announcement_detail(
+                    self.client.fetch_announcement_detail(
+                        information_id=source_id,
+                        idnumber=idnumber,
+                        rishunen=(content.get("metadata") or {}).get("rishunen"),
+                    ),
+                    idnumber=idnumber,
+                    info_id=source_id,
+                    base_url=self.client.base_url,
+                )
         except Exception as exc:
             LOGGER.warning("detail fetch failed for %s: %s", content.get("stable_id"), exc)
             return "failed", content

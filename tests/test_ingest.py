@@ -779,6 +779,30 @@ def test_detail_failure_preserves_stored_fields_and_retries_next_sync(
         )
 
 
+def test_a_url_that_cannot_be_parsed_counts_as_a_failed_detail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A bad assignment URL must not stop the course sync or wipe stored fields."""
+    import uribo_mcp.ingest as ingest_module
+
+    settings = load_settings(root=tmp_path)
+    client = _DetailSwitchClient()
+    with database(settings.paths.db_path) as connection:
+        ingestor = _ingestor(settings, connection, client)
+        ingestor.sync_course(idnumber="C1", skip_unchanged_details=True)
+
+        def broken_urlparse(url: str):
+            raise ValueError("Invalid IPv6 URL")
+
+        monkeypatch.setattr(ingest_module, "urlparse", broken_urlparse)
+        result = ingestor.sync_course(idnumber="C1", skip_unchanged_details=False)
+        row = connection.execute(
+            "SELECT body FROM items WHERE source_id='assignment/C1/7'"
+        ).fetchone()
+    assert result["details_fetched"] == 2
+    assert row["body"] == "初回の課題本文"
+
+
 def test_detail_failure_skips_attachments_and_unrequested_row_is_not_preserved(
     tmp_path: Path,
 ) -> None:
